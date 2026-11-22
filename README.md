@@ -16,26 +16,29 @@ This file is the SDK reference. Design and rationale:
 bun add github:rniverse/connectors#dist
 ```
 
-Install only the peers for the connectors you use:
+`drizzle-orm`, `postgres` and `kafkajs` are regular dependencies: they come
+with connectors, and services import them from here (see Entry points) rather
+than depending on them, so their versions are set in this package only.
+Add the optional peers only for the connectors you use:
 
 | peer | version | for |
 |---|---|---|
 | `@rniverse/utils` | `github:rniverse/utils#dist` | always |
-| `drizzle-orm` + `postgres` | `^0.45.2` / `^3.4.9` | `PostgresConnector` |
-| `@valkey/valkey-glide` | `^2.5.2` | `RedisConnector` |
-| `mongodb` | `^7.6.0` | `MongoConnector` |
-| `kafkajs` | `^2.2.4` | `KafkaConnector` |
+| `@valkey/valkey-glide` | `^2.5.2` | `RedisConnector` (optional) |
+| `mongodb` | `^7.6.0` | `MongoConnector` (optional) |
 
 ### Entry points
 
 | import | loads |
 |---|---|
-| `@rniverse/connectors/postgres` | `PostgresConnector`, `PostgresListener` — drizzle + postgres only |
+| `@rniverse/connectors/postgres` | `PostgresConnector`, `PostgresListener`, plus `drizzle`, `migrate`, `postgres` — drizzle + postgres only |
+| `@rniverse/connectors/drizzle` | `drizzle-orm` re-exported (`eq`, `and`, `sql`, …) |
+| `@rniverse/connectors/drizzle/pg-core` | `drizzle-orm/pg-core` re-exported (`pgTable`, …) |
 | `@rniverse/connectors/redis` | `RedisConnector`, `RedisSubscriber` — glide only |
 | `@rniverse/connectors/mongo` | `MongoConnector` — mongodb only |
-| `@rniverse/connectors/kafka` | `KafkaConnector`, `KafkaProducer`, `KafkaConsumer` — kafkajs only |
+| `@rniverse/connectors/kafka` | `KafkaConnector`, `KafkaProducer`, `KafkaConsumer`, kafkajs handler types — kafkajs only |
 | `@rniverse/connectors/shared` | `Link`, `Connector`, `LinkError`, `HealthCheck`, shared types |
-| `@rniverse/connectors` | everything (loads every driver) |
+| `@rniverse/connectors` | everything (loads every driver, so needs both optional peers) |
 
 Every connector subpath also re-exports `LinkError` and the shared types.
 
