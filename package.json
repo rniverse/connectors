@@ -20,6 +20,14 @@
 			"types": "./dist/lib/core/postgres/index.d.ts",
 			"default": "./dist/lib/core/postgres/index.js"
 		},
+		"./drizzle": {
+			"types": "./dist/lib/core/drizzle/index.d.ts",
+			"default": "./dist/lib/core/drizzle/index.js"
+		},
+		"./drizzle/pg-core": {
+			"types": "./dist/lib/core/drizzle/pg-core.d.ts",
+			"default": "./dist/lib/core/drizzle/pg-core.js"
+		},
 		"./redis": {
 			"types": "./dist/lib/core/redis/index.d.ts",
 			"default": "./dist/lib/core/redis/index.js"
@@ -50,19 +58,30 @@
 	"devDependencies": {
 		"@biomejs/biome": "^2.5.12",
 		"@types/bun": "^1.4.0",
+		"@valkey/valkey-glide": "^2.5.2",
 		"drizzle-kit": "^0.31.10",
+		"mongodb": "^7.6.0",
 		"tsc-alias": "^1.9.4"
 	},
 	"peerDependencies": {
 		"@rniverse/utils": "github:rniverse/utils#dist",
 		"@valkey/valkey-glide": "^2.5.2",
-		"drizzle-orm": "^0.45.2",
-		"kafkajs": "^2.2.4",
 		"mongodb": "^7.6.0",
-		"postgres": "^3.4.9",
 		"typescript": "^7.0.2"
 	},
 	"private": true,
 	"type": "module",
-	"dependencies": {}
+	"dependencies": {
+		"drizzle-orm": "^0.45.2",
+		"kafkajs": "^2.2.4",
+		"postgres": "^3.4.9"
+	},
+	"peerDependenciesMeta": {
+		"@valkey/valkey-glide": {
+			"optional": true
+		},
+		"mongodb": {
+			"optional": true
+		}
+	}
 }
