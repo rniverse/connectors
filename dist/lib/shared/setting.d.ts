@@ -1,8 +1,31 @@
-/** A numeric setting: the explicit option, else its env var, else the default. */
+/**
+ * A numeric setting: the explicit option, else its env var, else the default.
+ *
+ * - An explicit number is used as given (fractions included), clamped to
+ *   `[min, max]`: `pool.max: -1` in code becomes `min` exactly as `-1` in the
+ *   env would.
+ * - An env value — or an explicit string, from an untyped config — must be a
+ *   plain number (`2000`, `1e4`, `Infinity`); anything else (`30s`, `abc`) is
+ *   ignored with a warning and the default applies. So is any other explicit
+ *   value that isn't a number (`null`, `true`).
+ * - `NaN` falls back to the default, with a warning.
+ * - `Infinity` is kept only where the consumer reads it as "no limit"
+ *   (`infinite: true`); otherwise it is clamped to `max`.
+ * - `max` defaults to unbounded. Past it a value is clamped, with a warning —
+ *   a timer over `MAX_TIMER_MS` would otherwise fail every time it runs.
+ * - `integer: true` rounds down — except a value between 0 and 1, which would
+ *   round to 0 (for these settings: off, no limit, not sent); it falls back to
+ *   the default, with a warning.
+ */
 export declare function setting(options: {
-    value: number | undefined;
+    value: unknown;
     env: string;
     min: number;
+    max?: number;
+    /** `Infinity` is a valid value (no limit) and is not clamped to `max`. */
+    infinite?: boolean;
+    /** Whole numbers only: counts, and timers in ms. */
+    integer?: boolean;
     fallback: number;
 }): number;
 /**

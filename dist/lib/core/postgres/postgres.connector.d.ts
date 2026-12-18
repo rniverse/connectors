@@ -10,6 +10,7 @@ export declare class PostgresConnector<TSchema extends PostgresSchema = Postgres
     private readonly config;
     private readonly appName;
     private readonly closeTimeout;
+    private readonly statementTimeout;
     constructor(config: PostgresConfig<TSchema>);
     get listeners(): Links<PostgresListener>;
     protected __open(): Promise<PostgresDatabase<TSchema>>;

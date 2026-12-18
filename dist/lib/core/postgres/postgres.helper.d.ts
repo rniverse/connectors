@@ -4,6 +4,7 @@ import type { PostgresConfig } from './postgres.type.js';
 export declare function client(options: {
     config: PostgresConfig;
     appName: string;
+    statementTimeout: number;
 }): Sql;
 /** A NOTIFY payload: parsed JSON when it parses, else the raw string. */
 export declare function payload(options: {

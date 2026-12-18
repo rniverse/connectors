@@ -4,6 +4,10 @@ import { appName, setting } from '../../shared/setting.js';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import { client } from './postgres.helper.js';
 import { PostgresListener } from './postgres.listener.js';
+// statement_timeout is a Postgres int: ms up to 2^31 − 1 (~24.8 days).
+const MAX_STATEMENT_TIMEOUT_MS = 2_147_483_647;
+// postgres.js waits up to `timeout` seconds on a setTimeout: keep it valid.
+const MAX_CLOSE_TIMEOUT_S = Math.floor(MAX_STATEMENT_TIMEOUT_MS / 1000);
 /**
  * One Postgres database: a postgres.js pool behind a drizzle db. Another
  * database = another connector. Extra connections: `listeners` (config).
@@ -12,6 +16,7 @@ export class PostgresConnector extends Connector {
     config;
     appName;
     closeTimeout;
+    statementTimeout;
     constructor(config) {
         super(config);
         this.config = config;
@@ -20,7 +25,17 @@ export class PostgresConnector extends Connector {
             value: config.closeTimeout,
             env: 'SQL_CLOSE_TIMEOUT_S',
             min: 0,
+            max: MAX_CLOSE_TIMEOUT_S,
             fallback: 5,
+        });
+        this.statementTimeout = setting({
+            value: config.statementTimeout,
+            env: 'SQL_STATEMENT_TIMEOUT_MS',
+            min: 0,
+            max: MAX_STATEMENT_TIMEOUT_MS,
+            integer: true,
+            // Off unless asked for: a startup parameter breaks PgBouncer pools.
+            fallback: 0,
         });
         for (const { channel, ...link } of config.listeners ?? []) {
             this.__adopt(new PostgresListener({
@@ -34,7 +49,11 @@ export class PostgresConnector extends Connector {
         return this.__of({ kind: PostgresListener });
     }
     async __open() {
-        const sql = client({ config: this.config, appName: this.appName });
+        const sql = client({
+            config: this.config,
+            appName: this.appName,
+            statementTimeout: this.statementTimeout,
+        });
         try {
             await sql `SELECT 1`;
         }

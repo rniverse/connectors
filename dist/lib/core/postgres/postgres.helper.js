@@ -22,7 +22,15 @@ function __options(options) {
         connect_timeout: pool.connectionTimeout,
         max_lifetime: pool.maxLifetime,
         prepare: config.prepare ?? true,
-        connection: { ...config.connection, application_name: options.appName },
+        connection: {
+            // 0 = not sent: the server's (role's, database's) default applies.
+            // Sent as a startup parameter — see `statementTimeout` for PgBouncer.
+            ...(options.statementTimeout > 0 && {
+                statement_timeout: options.statementTimeout,
+            }),
+            ...config.connection,
+            application_name: options.appName,
+        },
     };
 }
 /** A postgres.js client for the config: `url` and fields as given — never parsed. */

@@ -1,4 +1,4 @@
-import type { BreakerState, CircuitBreaker } from '@rniverse/utils/resilience';
+import { type BreakerState, type CircuitBreaker } from '@rniverse/utils/resilience';
 import type { Result } from '@rniverse/utils/result';
 import { LinkError } from './errors.js';
 import type { ConnectorOptions, HealthCheckOptions, HealthOptions, LinkEventMap, LinkOptions, LinkState, Listener } from './shared.type.js';
@@ -9,6 +9,10 @@ export type LinkInit = LinkOptions & {
     parent?: AnyLink;
     /** Health settings inherited from the connector; `health` overrides them. */
     defaults?: HealthOptions;
+    /** How long `close()` waits for the driver; inherited from the connector. */
+    close?: {
+        timeout?: number;
+    };
 };
 /**
  * A connector's extra connections of one kind, by name — read-only.
@@ -43,6 +47,9 @@ export declare abstract class Link<Instance, Events extends LinkEventMap = LinkE
     private instance;
     private announced;
     private epoch;
+    private pendingClose;
+    private shutting;
+    private readonly shutLimit;
     private readonly connection;
     private readonly checker;
     private readonly handlers;
@@ -67,12 +74,19 @@ export declare abstract class Link<Instance, Events extends LinkEventMap = LinkE
     /**
      * Create the driver object and connect it — idempotent, concurrent calls
      * share one connect. A no-op when there already is one (the driver owns
-     * reconnecting it). A closed link reopens with a fresh one. An extra
+     * reconnecting it). A closed link reopens with a fresh one; while a
+     * `close()` is still running it rejects `NOT_READY` instead. An extra
      * connection whose connector isn't ready logs a warning and returns: its
      * connector connects it once ready.
      */
     connect(): Promise<void>;
-    /** The owner's close: extras first, then this link. */
+    /**
+     * The owner's close: extras first (together), then this link. The whole
+     * close gets `close.timeout` ms (env `CLOSE_TIMEOUT_MS`, default 10000) —
+     * the extras' shutdowns and then this driver's share one deadline; past it
+     * the link is `closed` anyway and the error is logged. Concurrent calls
+     * share one close.
+     */
     close(): Promise<void>;
     /** One raw check — no retry, no breaker. Never throws. */
     ping(): Promise<Result<unknown>>;
@@ -99,6 +113,8 @@ export declare abstract class Link<Instance, Events extends LinkEventMap = LinkE
     protected __extras(): AnyLink[];
     /** Whether a driver object exists. */
     protected get opened(): boolean;
+    /** Whether a `close()` is running. */
+    protected get closing(): boolean;
     /** The current epoch — capture it when opening, pass it to `__mark`. */
     protected __epoch(): number;
     /**
@@ -113,6 +129,21 @@ export declare abstract class Link<Instance, Events extends LinkEventMap = LinkE
     /** Fire an event to every listener, in order. */
     protected __emit<T extends keyof Events & string>(type: T, event: Events[T]): void;
     protected __notReady(): LinkError;
+    /** Closing or closed. */
+    private get gone();
+    /** Open and not closing: what an extra needs from its connector to open. */
+    private get live();
+    private __closingError;
+    /**
+     * What a health check connects with: the driver object if there is one,
+     * else a first open — never while closing or closed, and for an extra only
+     * while its connector is up.
+     */
+    private __ensure;
+    /** What an extra waits for: `kafka is connecting`. */
+    private __waiting;
+    private __waitingError;
+    private __close;
     private __connect;
     private __state;
     /** This connector failed: take its live extras down with it — state only. */
@@ -133,6 +164,7 @@ export declare abstract class Link<Instance, Events extends LinkEventMap = LinkE
 export declare abstract class Connector<Instance, Events extends LinkEventMap = LinkEventMap> extends Link<Instance, Events> {
     private readonly adopted;
     private readonly defaults;
+    private readonly closeOptions;
     private readonly every;
     private timer;
     private passing;
