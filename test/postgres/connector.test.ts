@@ -12,6 +12,17 @@ const URL =
 	process.env.POSTGRES_TEST_URL ||
 	'postgres://tester:tester@localhost:55433/tester';
 
+// Every connection below is derived from URL, so the suite runs against
+// whatever POSTGRES_TEST_URL points at (docker compose or a local server).
+const TARGET = new globalThis.URL(URL);
+const withPassword = (password: string) => {
+	const url = new globalThis.URL(URL);
+	url.password = password;
+	return url.toString();
+};
+// Port 1 is reserved and refused on any normal host: a connect that must fail.
+const CLOSED_PORT_URL = 'postgres://nope:nope@127.0.0.1:1/nope';
+
 const appNameOf = async (c: PostgresConnector) => {
 	const rows = await c.getInstance()
 		.$client`SELECT current_setting('application_name') AS name`;
@@ -49,8 +60,8 @@ describe('PostgresConnector', () => {
 	test('url and fields combine — fields override the URL, never parsed out of it', async () => {
 		connector = new PostgresConnector({
 			name: 'pg',
-			url: 'postgres://tester:WRONG@localhost:55433/tester',
-			password: 'tester', // overrides the URL's wrong password
+			url: withPassword('WRONG'),
+			password: decodeURIComponent(TARGET.password), // overrides the URL's wrong password
 		});
 		await connector.connect();
 		expect(connector.state).toBe('ready');
@@ -59,11 +70,11 @@ describe('PostgresConnector', () => {
 	test('fields only, no url', async () => {
 		connector = new PostgresConnector({
 			name: 'pg',
-			host: 'localhost',
-			port: 55433,
-			database: 'tester',
-			user: 'tester',
-			password: 'tester',
+			host: TARGET.hostname,
+			port: Number(TARGET.port || 5432),
+			database: TARGET.pathname.slice(1),
+			user: decodeURIComponent(TARGET.username),
+			password: decodeURIComponent(TARGET.password),
 		});
 		await connector.connect();
 		expect(connector.state).toBe('ready');
@@ -73,7 +84,7 @@ describe('PostgresConnector', () => {
 		const events: string[] = [];
 		connector = new PostgresConnector({
 			name: 'pg',
-			url: 'postgres://nope:nope@127.0.0.1:5433/nope',
+			url: CLOSED_PORT_URL,
 			pool: { connectionTimeout: 2 },
 		});
 		connector.on('fail', {
@@ -86,6 +97,32 @@ describe('PostgresConnector', () => {
 		expect(connector.state).toBe('failed');
 		expect(events).toEqual(['fail']);
 		expect(() => connector!.getInstance()).toThrow(LinkError);
+	});
+
+	describe('statement_timeout', () => {
+		test('defaults to 30s, so one slow query cannot hold a connection forever', async () => {
+			connector = new PostgresConnector({ name: 'pg', url: URL, appName: 't' });
+			await connector.connect();
+			const rows = await connector.getInstance()
+				.$client`SHOW statement_timeout`;
+			expect((rows[0] as { statement_timeout: string }).statement_timeout).toBe(
+				'30s',
+			);
+		});
+
+		test('a statement past the limit is cancelled by the server', async () => {
+			connector = new PostgresConnector({
+				name: 'pg',
+				url: URL,
+				appName: 't',
+				statementTimeout: 100,
+			});
+			await connector.connect();
+			const sql = connector.getInstance().$client;
+			await expect(sql`SELECT pg_sleep(1)`).rejects.toMatchObject({
+				code: '57014', // query_canceled
+			});
+		});
 	});
 
 	describe('application_name', () => {

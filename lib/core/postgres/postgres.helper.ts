@@ -15,6 +15,7 @@ const POOL_DEFAULTS = {
 function __options(options: {
 	config: PostgresConfig;
 	appName: string;
+	statementTimeout: number;
 }): Options<Record<string, never>> {
 	const { config } = options;
 	const pool = { ...POOL_DEFAULTS, ...config.pool };
@@ -29,7 +30,11 @@ function __options(options: {
 		connect_timeout: pool.connectionTimeout,
 		max_lifetime: pool.maxLifetime,
 		prepare: config.prepare ?? true,
-		connection: { ...config.connection, application_name: options.appName },
+		connection: {
+			statement_timeout: options.statementTimeout,
+			...config.connection,
+			application_name: options.appName,
+		},
 	};
 }
 
@@ -37,6 +42,7 @@ function __options(options: {
 export function client(options: {
 	config: PostgresConfig;
 	appName: string;
+	statementTimeout: number;
 }): Sql {
 	const settings = __options(options);
 	const { url } = options.config;

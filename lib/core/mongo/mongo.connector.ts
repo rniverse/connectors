@@ -7,12 +7,24 @@ import { type Db, MongoClient, type MongoClientOptions } from 'mongodb';
 import { options } from './mongo.helper';
 import type { MongoConfig } from './mongo.type';
 
+/** True when at least one server in the cluster accepts writes. */
+export function writable(description: {
+	servers: Map<string, { isWritable: boolean }>;
+}): boolean {
+	for (const server of description.servers.values()) {
+		if (server.isWritable) return true;
+	}
+	return false;
+}
+
 /**
  * One Mongo cluster — `getInstance()` is the `MongoClient`. Many databases on
  * the same pool via `db(name)`; no extra connections to track.
  *
- * State also follows the driver's server heartbeats: a failed heartbeat marks
- * it `failed`, the next successful one `ready` again (`recover`).
+ * State follows the driver's view of the whole cluster: `failed` while no
+ * server can take writes, `ready` again once one can (`recover`). Not the
+ * per-server heartbeats: on a replica set one secondary missing a heartbeat
+ * is normal and does not make the cluster unusable.
  */
 export class MongoConnector extends Connector<MongoClient> {
 	private readonly url: string;
@@ -37,12 +49,17 @@ export class MongoConnector extends Connector<MongoClient> {
 	protected async __open(): Promise<MongoClient> {
 		const epoch = this.__epoch();
 		const client = new MongoClient(this.url, this.settings);
-		client.on('serverHeartbeatFailed', (event) =>
-			this.__mark({ state: 'failed', epoch, error: event.failure }),
-		);
-		client.on('serverHeartbeatSucceeded', () =>
-			this.__mark({ state: 'ready', epoch }),
-		);
+		client.on('topologyDescriptionChanged', (event) => {
+			if (writable(event.newDescription)) {
+				this.__mark({ state: 'ready', epoch });
+				return;
+			}
+			this.__mark({
+				state: 'failed',
+				epoch,
+				error: new Error(`${this.label}: no server can take writes`),
+			});
+		});
 		try {
 			await client.connect();
 			await client.db(this.database).admin().ping();

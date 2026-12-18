@@ -12,6 +12,8 @@ import type {
 	PostgresSchema,
 } from './postgres.type';
 
+const STATEMENT_TIMEOUT_MS = 30_000;
+
 /**
  * One Postgres database: a postgres.js pool behind a drizzle db. Another
  * database = another connector. Extra connections: `listeners` (config).
@@ -22,6 +24,7 @@ export class PostgresConnector<
 	private readonly config: PostgresConfig<TSchema>;
 	private readonly appName: string;
 	private readonly closeTimeout: number;
+	private readonly statementTimeout: number;
 
 	constructor(config: PostgresConfig<TSchema>) {
 		super(config);
@@ -32,6 +35,12 @@ export class PostgresConnector<
 			env: 'SQL_CLOSE_TIMEOUT_S',
 			min: 0,
 			fallback: 5,
+		});
+		this.statementTimeout = setting({
+			value: config.statementTimeout,
+			env: 'SQL_STATEMENT_TIMEOUT_MS',
+			min: 0,
+			fallback: STATEMENT_TIMEOUT_MS,
 		});
 		for (const { channel, ...link } of config.listeners ?? []) {
 			this.__adopt(
@@ -49,7 +58,11 @@ export class PostgresConnector<
 	}
 
 	protected async __open(): Promise<PostgresDatabase<TSchema>> {
-		const sql = client({ config: this.config, appName: this.appName });
+		const sql = client({
+			config: this.config,
+			appName: this.appName,
+			statementTimeout: this.statementTimeout,
+		});
 		try {
 			await sql`SELECT 1`;
 		} catch (error) {

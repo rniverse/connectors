@@ -41,6 +41,12 @@ export type PostgresConfig<TSchema extends PostgresSchema = PostgresSchema> =
 		schema?: TSchema;
 		/** `application_name`. Required: this, else the `INSTANCE_NAME` env var. */
 		appName?: string;
+		/**
+		 * Milliseconds one statement may run before the server cancels it.
+		 * Env `SQL_STATEMENT_TIMEOUT_MS`, default 30000; 0 turns it off. A
+		 * `statement_timeout` in `connection` wins over both.
+		 */
+		statementTimeout?: number;
 		/** Seconds `close()` waits for in-flight queries. Env `SQL_CLOSE_TIMEOUT_S`, default 5. */
 		closeTimeout?: number;
 		/** Raw server settings (GUCs); `application_name` comes from `appName`. */

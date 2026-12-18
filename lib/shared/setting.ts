@@ -4,20 +4,21 @@ import { environment } from '@rniverse/utils/env';
 import { boundedParseInt } from '@rniverse/utils/generic';
 import { LinkError } from './errors';
 
-/** A numeric setting: the explicit option, else its env var, else the default. */
+/**
+ * A numeric setting: the explicit option, else its env var, else the default.
+ * Both sources go through the same bounds, so `pool.max: -1` in code is
+ * clamped to `min` exactly as `-1` in the env would be.
+ */
 export function setting(options: {
 	value: number | undefined;
 	env: string;
 	min: number;
 	fallback: number;
 }): number {
-	return (
-		options.value ??
-		boundedParseInt(environment.get(options.env), {
-			min: options.min,
-			fallback: options.fallback,
-		})
-	);
+	return boundedParseInt(options.value ?? environment.get(options.env), {
+		min: options.min,
+		fallback: options.fallback,
+	});
 }
 
 /**

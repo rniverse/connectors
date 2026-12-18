@@ -44,6 +44,30 @@ describe('setting', () => {
 	});
 });
 
+describe('setting bounds', () => {
+	test('an explicit value below min is clamped, like the env value', () => {
+		withEnv('X_TEST_SETTING', '-5', () => {
+			expect(
+				setting({ value: -1, env: 'X_TEST_SETTING', min: 0, fallback: 1 }),
+			).toBe(0);
+			expect(
+				setting({
+					value: undefined,
+					env: 'X_TEST_SETTING',
+					min: 0,
+					fallback: 1,
+				}),
+			).toBe(0);
+		});
+	});
+
+	test('a non-finite explicit value falls back to the default', () => {
+		expect(
+			setting({ value: Number.NaN, env: 'X_UNSET', min: 0, fallback: 4 }),
+		).toBe(4);
+	});
+});
+
 describe('appName', () => {
 	test('config wins, then INSTANCE_NAME', () => {
 		withEnv('INSTANCE_NAME', 'from-env', () => {
