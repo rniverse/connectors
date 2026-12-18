@@ -188,7 +188,13 @@ noticed back.
   to its driver; a `closed` one is skipped (the owner closed it on purpose).
 - **An extra's `connect()` before its connector is `ready`** logs a warning
   (`kafka/notifier: waiting — kafka is connecting`) and returns — no throw,
-  no wait; the connector connects it later.
+  no wait; the connector connects it later. That holds for a `closed` extra
+  too: it goes back to `idle` and comes up with its connector (not while the
+  connector is closing).
+- **An extra's `health()` before its first open**, while its connector isn't
+  `ready`, returns `NOT_READY` (`kafka/notifier: kafka is connecting`)
+  without counting a failed check — a readiness probe during boot doesn't
+  trip its circuit.
 - **Their state follows the connector down and back — state only.** Connector
   → `failed`: each `ready` / `connecting` extra → `failed` (`fail`), nothing
   torn down. Connector `ready` again: each goes back to what it was (`recover`).
@@ -216,19 +222,29 @@ Every setting: explicit option → env var → default.
 |---|---|---|---|---|
 | App name shown to the server | `appName` | `INSTANCE_NAME` | **none — required** (`MISSING_APP_NAME`) | |
 | Pings per health check | `health.attempts` | `MAX_HEALTH_RETRIES` | 3 | 1–100, whole |
-| Ping timeout | `health.timeout` | `HEALTH_TIMEOUT_MS` | 2000 ms | ≤ 2147483647; `0` / `Infinity` = no limit |
+| Ping timeout | `health.timeout` | `HEALTH_TIMEOUT_MS` | 2000 ms | ≤ 2147483647, whole; `0` / `Infinity` = no limit |
 | Failed checks to open the circuit | `health.threshold` | `CIRCUIT_THRESHOLD` | 3 | ≥ 1, whole |
 | Circuit cooldown | `health.cooldown` | `CIRCUIT_COOLDOWN_MS` | 30000 ms | `Infinity` = only a manual trial |
-| Recover timer | `recover.every` | `RECOVER_EVERY_MS` | off (0) | ≤ 2147483647 |
-| Close wait per driver | `close.timeout` (connector) | `CLOSE_TIMEOUT_MS` | 10000 ms | ≤ 2147483647; `0` / `Infinity` = no limit |
-| Postgres close grace | `closeTimeout` | `SQL_CLOSE_TIMEOUT_S` | 5 s | |
+| Recover timer | `recover.every` | `RECOVER_EVERY_MS` | off (0) | ≤ 2147483647, whole |
+| Close wait (whole `close()`) | `close.timeout` (connector) | `CLOSE_TIMEOUT_MS` | 10000 ms | ≤ 2147483647, whole; `0` / `Infinity` = no limit |
+| Postgres close grace | `closeTimeout` | `SQL_CLOSE_TIMEOUT_S` | 5 s | ≤ 2147483; cut short by `close.timeout` |
 | Postgres statement timeout | `statementTimeout` | `SQL_STATEMENT_TIMEOUT_MS` | **off** (0 = not sent) | ≤ 2147483647 |
 
-An explicit option is used as given (fractions too). An env value must be a
-plain number (`2000`, `1e4`, `Infinity`): anything else (`30s`) is ignored
-with a warning and the default applies. Below the range → its minimum; above
-→ its maximum, with a warning (a timer past 2147483647 ms would fail every
-time); `Infinity` only where the table says it means something.
+An explicit number is used as given (fractions too, except where the table
+says whole: those round down). An env value — or an explicit string — must be
+a plain number (`2000`, `1e4`, `Infinity`): anything else (`30s`) is ignored
+with a warning and the default applies; so is an explicit value that isn't a
+number (`null`, `true`). A whole-number setting between 0 and 1 (`0.5`)
+would round to 0 (off / no limit), so it too falls back to the default, with
+a warning. Below the range → its minimum; above → its maximum, with a
+warning (a timer past 2147483647 ms would fail every time); `Infinity` only
+where the table says it means something.
+
+`close.timeout` bounds the whole `close()`: the extras (together) and then
+the connector's own driver share one deadline. The Postgres close grace runs
+inside it, so a `SQL_CLOSE_TIMEOUT_S` longer than `close.timeout` is cut
+short — raise both. With `cooldown: Infinity` an open circuit's
+`breaker.remaining` is `Infinity`, which `JSON.stringify` writes as `null`.
 
 Extra connections use their connector's `health` settings unless given their
 own, and always its `close.timeout`. URLs are handed to the driver as given — never parsed.
@@ -325,11 +341,19 @@ new MongoConnector({
 No extra connections. `ping()`: `admin().ping()` under the client's read
 preference. State follows the driver's view of the whole cluster
 (`topologyDescriptionChanged`), not single heartbeats: with the default
-`readPreference: primary`, `failed` while no server takes writes; with any
-other read preference, `failed` while no server can serve reads; on a direct
-connection (`directConnection=true`), `failed` while that one server is down.
-`ready` again (`recover`) once it can. The `fail` error names the driver's
-own server error (auth, TLS, DNS, refused…) in its message and `cause`.
+`readPreference: primary`, `failed` while no server takes writes; with
+`readPreference: secondary` on a replica set, `failed` while no secondary is
+up (the primary alone can't serve it); with any other read preference,
+`failed` while no server can serve reads; on a direct connection
+(`directConnection=true`), `failed` while that one server is down. `ready`
+again (`recover`) once it can. The `fail` error names the driver's own server
+errors (auth, TLS, DNS, refused…) in its message and `cause`, every server's
+by address (an `AggregateError` when there are several). The first
+`connect()` pings under the read preference too: with `readPreference:
+secondary` and no secondary up it waits `serverSelectionTimeoutMS` (default
+10000 ms) and rejects, rather than booting on a cluster that can't serve the
+reads it was configured for. Tag sets and `maxStalenessSeconds` are not part
+of the state rule: a secondary that doesn't match them still counts.
 
 ## KafkaConnector — `/kafka`
 

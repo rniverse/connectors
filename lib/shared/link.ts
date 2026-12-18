@@ -124,6 +124,7 @@ export abstract class Link<
 			min: 0,
 			max: MAX_TIMER_MS,
 			infinite: true,
+			integer: true,
 			fallback: 10_000,
 		});
 		this.checker = new HealthCheck({
@@ -206,21 +207,25 @@ export abstract class Link<
 	async connect(): Promise<void> {
 		if (this.shutting) throw this.__closingError();
 		const upstream = this.upstream;
+		// A closed link reopens — an extra too, even before its connector is
+		// ready again: back to `idle`, its connector then connects it. Not while
+		// the connector is closing: that close is taking it down.
+		if (this.current === 'closed' && !upstream?.shutting) {
+			this.__state({ state: 'idle' });
+		}
 		if (upstream && !upstream.live) {
-			log.warn(
-				`${this.label}: waiting — ${upstream.name} is ${upstream.shutting ? 'closing' : upstream.state}`,
-			);
+			log.warn(`${this.label}: waiting — ${this.__waiting(upstream)}`);
 			return;
 		}
-		if (this.current === 'closed') this.__state({ state: 'idle' });
 		return this.connection.get();
 	}
 
 	/**
-	 * The owner's close: extras first (together), then this link. Each driver
-	 * gets `close.timeout` ms to shut (env `CLOSE_TIMEOUT_MS`, default 10000);
-	 * past it the link is `closed` anyway and the error is logged. Concurrent
-	 * calls share one close.
+	 * The owner's close: extras first (together), then this link. The whole
+	 * close gets `close.timeout` ms (env `CLOSE_TIMEOUT_MS`, default 10000) —
+	 * the extras' shutdowns and then this driver's share one deadline; past it
+	 * the link is `closed` anyway and the error is logged. Concurrent calls
+	 * share one close.
 	 */
 	close(): Promise<void> {
 		this.pendingClose ??= this.__close().finally(() => {
@@ -248,6 +253,13 @@ export abstract class Link<
 	 */
 	async health(options: HealthCheckOptions = {}): Promise<Result<unknown>> {
 		if (this.gone) return { ok: false, error: this.__notReady() };
+		// An extra with no driver object whose connector isn't up can't be
+		// checked yet: not ready, but not a failed check against its breaker —
+		// a readiness probe during boot must not trip it.
+		const upstream = this.upstream;
+		if (upstream && !this.instance && !upstream.live) {
+			return { ok: false, error: this.__waitingError(upstream) };
+		}
 		const result = await this.checker.check(options);
 		// Closed (or closing) while the check ran: it says nothing about a link
 		// that is going away, and must not bring it back.
@@ -368,19 +380,30 @@ export abstract class Link<
 		if (this.current === 'closed') throw this.__notReady();
 		if (this.instance) return;
 		const upstream = this.upstream;
-		if (upstream && !upstream.live) {
-			throw new LinkError({
-				code: 'NOT_READY',
-				link: this.name,
-				connector: this.connector,
-				message: `${this.label}: ${upstream.name} is ${upstream.shutting ? 'closing' : upstream.state}`,
-			});
-		}
+		if (upstream && !upstream.live) throw this.__waitingError(upstream);
 		return this.connection.get();
+	}
+
+	/** What an extra waits for: `kafka is connecting`. */
+	private __waiting(upstream: AnyLink): string {
+		return `${upstream.name} is ${upstream.shutting ? 'closing' : upstream.state}`;
+	}
+
+	private __waitingError(upstream: AnyLink): LinkError {
+		return new LinkError({
+			code: 'NOT_READY',
+			link: this.name,
+			connector: this.connector,
+			message: `${this.label}: ${this.__waiting(upstream)}`,
+		});
 	}
 
 	private async __close(): Promise<void> {
 		this.shutting = true;
+		// One deadline for the whole close, extras included.
+		const limited =
+			this.shutLimit > 0 && this.shutLimit !== Number.POSITIVE_INFINITY;
+		const deadline = Date.now() + this.shutLimit;
 		try {
 			this.epoch++;
 			this.connection.reset();
@@ -390,7 +413,11 @@ export abstract class Link<
 			this.announced = null;
 			this.held = null;
 			if (instance) {
-				await timeout(() => this.__shut({ instance }), this.shutLimit).catch(
+				// What the extras left of it — at least 1 ms (0 means no limit).
+				const left = limited
+					? Math.max(1, deadline - Date.now())
+					: this.shutLimit;
+				await timeout(() => this.__shut({ instance }), left).catch(
 					(error: unknown) => {
 						log.error(error, `${this.label}: shutting the connection failed`);
 					},
@@ -531,6 +558,7 @@ export abstract class Connector<
 			env: 'RECOVER_EVERY_MS',
 			min: 0,
 			max: MAX_TIMER_MS,
+			integer: true,
 			fallback: 0,
 		});
 	}

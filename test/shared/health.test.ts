@@ -296,6 +296,27 @@ describe('HealthCheck — settings at the edges', () => {
 		expect((await health.check()).ok).toBe(true);
 	});
 
+	test('a sub-millisecond timeout falls back to the default instead of failing every check', async () => {
+		const target = fakeTarget();
+		const warn = spyOn(log, 'warn').mockImplementation(() => {});
+		try {
+			const health = new HealthCheck({
+				name: 'Fake',
+				target,
+				health: { attempts: 1, timeout: 0.4 },
+			});
+			// 0.4 ms cut off every ping that takes a tick; 0 would mean no limit.
+			expect((health as unknown as { timeout: number }).timeout).toBe(2_000);
+			target.ping = async () => {
+				await sleep(5);
+				return { ok: true };
+			};
+			expect((await health.check()).ok).toBe(true);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
 	test('cooldown: Infinity keeps the circuit open until a manual trial', async () => {
 		const target = fakeTarget();
 		target.mode = 'fail';

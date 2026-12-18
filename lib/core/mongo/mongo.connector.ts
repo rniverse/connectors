@@ -9,6 +9,9 @@ import type { MongoConfig } from './mongo.type';
 
 /** What `usable` reads of one server (a driver `ServerDescription`). */
 type ServerView = {
+	/** `RSPrimary`, `RSSecondary`, `Mongos`, `Unknown`, … */
+	type?: string;
+	address?: string;
 	isWritable: boolean;
 	isReadable: boolean;
 	error?: unknown;
@@ -18,11 +21,14 @@ type ServerView = {
 type ClusterView = { type: string; servers: Map<string, ServerView> };
 
 /**
- * Whether the cluster can serve this connector the way it is configured:
+ * Whether the cluster can serve this connector the way it is configured —
+ * the same servers `ping()` may select:
  *
  * - a direct connection (`Single`) — the one server is up, whatever its role
  *   (the driver reads from a secondary there, and so does `ping()`);
  * - `readPreference` primary (the default) — some server takes writes;
+ * - `secondary` on a replica set — some secondary is up (a primary alone
+ *   can't serve it);
  * - any other read preference — some server can serve reads, so a replica
  *   set without a primary does not flap between `failed` and `ready`.
  */
@@ -31,18 +37,41 @@ export function usable(
 	options: { mode: string },
 ): boolean {
 	const servers = [...description.servers.values()];
-	if (description.type !== 'Single' && options.mode === 'primary') {
+	if (description.type === 'Single') {
+		return servers.some((server) => server.isReadable);
+	}
+	if (options.mode === 'primary') {
 		return servers.some((server) => server.isWritable);
+	}
+	if (
+		options.mode === 'secondary' &&
+		description.type.startsWith('ReplicaSet')
+	) {
+		return servers.some((server) => server.type === 'RSSecondary');
 	}
 	return servers.some((server) => server.isReadable);
 }
 
-/** Why the cluster isn't usable: the first server error the driver kept. */
-function reason(description: ClusterView): Error | undefined {
-	for (const server of description.servers.values()) {
-		if (server.error instanceof Error) return server.error;
+/**
+ * Why the cluster isn't usable: every server error the driver kept — one
+ * server's error as is, several as an `AggregateError`, each by address.
+ */
+export function reason(description: ClusterView): Error | undefined {
+	const failures: { address: string; error: Error }[] = [];
+	for (const [key, server] of description.servers) {
+		if (server.error instanceof Error) {
+			failures.push({ address: server.address ?? key, error: server.error });
+		}
 	}
-	return undefined;
+	const [first] = failures;
+	if (!first) return undefined;
+	if (failures.length === 1) return first.error;
+	return new AggregateError(
+		failures.map(({ error }) => error),
+		failures
+			.map(({ address, error }) => `${address}: ${error.message}`)
+			.join('; '),
+	);
 }
 
 export class MongoConnector extends Connector<MongoClient> {
@@ -79,7 +108,7 @@ export class MongoConnector extends Connector<MongoClient> {
 			const what =
 				mode === 'primary' && description.type !== 'Single'
 					? 'no server can take writes'
-					: `no server can serve reads (readPreference ${mode})`;
+					: `no server can serve readPreference ${mode}`;
 			this.__mark({
 				state: 'failed',
 				epoch,

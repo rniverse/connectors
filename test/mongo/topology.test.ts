@@ -3,11 +3,17 @@
 
 import { afterEach, describe, expect, test } from 'bun:test';
 import { MongoConnector } from '@core/mongo';
-import { usable } from '@core/mongo/mongo.connector';
+import { reason, usable } from '@core/mongo/mongo.connector';
 import { sleep } from '@rniverse/utils/generic';
 import type { Socket, TCPSocketListener } from 'bun';
 
 type Role = 'primary' | 'secondary' | 'unknown';
+
+const SERVER_TYPE: Record<Role, string> = {
+	primary: 'RSPrimary',
+	secondary: 'RSSecondary',
+	unknown: 'Unknown',
+};
 
 const cluster = (type: string, ...roles: Role[]) => ({
 	type,
@@ -15,6 +21,10 @@ const cluster = (type: string, ...roles: Role[]) => ({
 		roles.map((role, i) => [
 			`s${i}`,
 			{
+				type:
+					type === 'Single' && role !== 'unknown'
+						? 'Standalone'
+						: SERVER_TYPE[role],
 				isWritable: role === 'primary',
 				isReadable: role !== 'unknown',
 			},
@@ -53,6 +63,76 @@ describe('mongo cluster state (usable)', () => {
 				mode: 'secondary',
 			}),
 		).toBe(false);
+	});
+
+	test('readPreference secondary: a primary alone cannot serve it', () => {
+		// ping() under `secondary` would fail here: usable must not say ready.
+		expect(
+			usable(cluster('ReplicaSetWithPrimary', 'primary', 'unknown'), {
+				mode: 'secondary',
+			}),
+		).toBe(false);
+		expect(
+			usable(cluster('ReplicaSetWithPrimary', 'primary', 'secondary'), {
+				mode: 'secondary',
+			}),
+		).toBe(true);
+		// secondaryPreferred falls back to the primary: usable.
+		expect(
+			usable(cluster('ReplicaSetWithPrimary', 'primary', 'unknown'), {
+				mode: 'secondaryPreferred',
+			}),
+		).toBe(true);
+		// Through mongos the router picks the secondary: any readable mongos.
+		expect(
+			usable(
+				{
+					type: 'Sharded',
+					servers: new Map([
+						['m0', { type: 'Mongos', isWritable: true, isReadable: true }],
+					]),
+				},
+				{ mode: 'secondary' },
+			),
+		).toBe(true);
+	});
+
+	test('the failure reason names every server that failed, not just the first', () => {
+		type Server =
+			Parameters<typeof reason>[0]['servers'] extends Map<string, infer S>
+				? S
+				: never;
+		const down = (address: string, message: string): Server => ({
+			type: 'Unknown',
+			address,
+			isWritable: false,
+			isReadable: false,
+			error: new Error(message),
+		});
+		const one = reason({
+			type: 'ReplicaSetNoPrimary',
+			servers: new Map<string, Server>([
+				['a:1', down('a:1', 'connection refused')],
+				['b:1', { type: 'RSSecondary', isWritable: false, isReadable: true }],
+			]),
+		});
+		expect(one?.message).toBe('connection refused');
+		const both = reason({
+			type: 'ReplicaSetNoPrimary',
+			servers: new Map<string, Server>([
+				['a:1', down('a:1', 'connection refused')],
+				['b:1', down('b:1', 'timed out')],
+			]),
+		});
+		expect(both).toBeInstanceOf(AggregateError);
+		expect(both?.message).toBe('a:1: connection refused; b:1: timed out');
+		expect((both as AggregateError).errors).toHaveLength(2);
+		expect(
+			reason({
+				type: 'Single',
+				servers: new Map([['a:1', { isWritable: true, isReadable: true }]]),
+			}),
+		).toBeUndefined();
 	});
 
 	test('a direct connection to a secondary is usable; to a down server it is not', () => {

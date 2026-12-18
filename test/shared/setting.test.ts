@@ -117,6 +117,70 @@ describe('setting bounds', () => {
 	});
 });
 
+describe('setting — values that are not numbers', () => {
+	const base = { env: 'X_TEST_SETTING', min: 0, fallback: 2_000 };
+
+	test('an explicit null, boolean or object falls back to the default, with a warning', () => {
+		const warn = spyOn(log, 'warn').mockImplementation(() => {});
+		try {
+			withEnv('X_TEST_SETTING', '7', () => {
+				for (const value of [null, true, {}]) {
+					expect(setting({ ...base, value })).toBe(2_000);
+				}
+			});
+			expect(warn).toHaveBeenCalledTimes(3);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	test('an explicit string is read like an env value: a plain number, or the default', () => {
+		const warn = spyOn(log, 'warn').mockImplementation(() => {});
+		try {
+			withEnv('X_TEST_SETTING', undefined, () => {
+				expect(setting({ ...base, value: '5000' })).toBe(5_000);
+				expect(setting({ ...base, value: ' 1e4 ' })).toBe(10_000);
+				// Never a string: `Date.now() + '30000'` concatenates.
+				expect(
+					typeof setting({ ...base, value: '30000', infinite: true }),
+				).toBe('number');
+				expect(setting({ ...base, value: '30s' })).toBe(2_000);
+				expect(setting({ ...base, value: '' })).toBe(2_000);
+			});
+			expect(warn).toHaveBeenCalledTimes(2);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+});
+
+describe('setting — whole numbers', () => {
+	const base = {
+		env: 'X_TEST_SETTING',
+		min: 0,
+		fallback: 2_000,
+		integer: true,
+	};
+
+	test('a value between 0 and 1 falls back instead of rounding to 0 (off / no limit)', () => {
+		const warn = spyOn(log, 'warn').mockImplementation(() => {});
+		try {
+			expect(setting({ ...base, value: 0.4 })).toBe(2_000);
+			withEnv('X_TEST_SETTING', '0.5', () => {
+				expect(setting({ ...base, value: undefined })).toBe(2_000);
+			});
+			expect(warn).toHaveBeenCalledTimes(2);
+			expect(setting({ ...base, value: 0 })).toBe(0);
+			expect(setting({ ...base, value: 1.5 })).toBe(1);
+			expect(
+				setting({ ...base, value: Number.POSITIVE_INFINITY, infinite: true }),
+			).toBe(Number.POSITIVE_INFINITY);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+});
+
 describe('appName', () => {
 	test('config wins, then INSTANCE_NAME', () => {
 		withEnv('INSTANCE_NAME', 'from-env', () => {

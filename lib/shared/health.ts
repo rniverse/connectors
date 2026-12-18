@@ -63,6 +63,7 @@ export class HealthCheck<T = unknown> {
 			min: 0,
 			max: MAX_TIMER_MS,
 			infinite: true,
+			integer: true,
 			fallback: 2_000,
 		});
 		this.breaker = new CircuitBreaker({

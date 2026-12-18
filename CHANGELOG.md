@@ -31,7 +31,9 @@ Behaviour changes — read before upgrading from 0.0.1.
   extra can't open while its connector is closing. Previously a `/health`
   probe during shutdown opened a new pool that outlived `close()` (state
   `closed`, yet `getInstance()` returned a live client). `connect()` after
-  `close()` has resolved still reopens. Concurrent `close()` calls share one.
+  `close()` has resolved still reopens — an extra too, even while its
+  connector is still connecting again (it waits and comes up with it).
+  Concurrent `close()` calls share one.
 
 ### Changed
 
@@ -40,17 +42,27 @@ Behaviour changes — read before upgrading from 0.0.1.
   database's default applies. It is a startup parameter, which PgBouncer
   rejects; see the README before turning it on behind a pool. Values are
   capped at 2147483647 ms.
-- **Every driver's shutdown is bounded**: `close: { timeout }` on a connector
-  (env `CLOSE_TIMEOUT_MS`, default 10000 ms, `0` / `Infinity` = no limit),
-  inherited by its extras. Past it the link is `closed`, the error is logged
-  and the driver finishes in the background — a kafkajs consumer stuck in
-  `eachMessage` no longer hangs shutdown forever. Extras now close together.
+- **Every shutdown is bounded**: `close: { timeout }` on a connector (env
+  `CLOSE_TIMEOUT_MS`, default 10000 ms, `0` / `Infinity` = no limit),
+  inherited by its extras. It bounds the whole `close()`: the extras (now
+  closed together) and then the connector's own driver share one deadline.
+  Past it the link is `closed`, the error is logged and the driver finishes
+  in the background — a kafkajs consumer stuck in `eachMessage` no longer
+  hangs shutdown forever. Postgres's own grace (`SQL_CLOSE_TIMEOUT_S`,
+  default 5 s) runs inside it: a grace longer than `close.timeout` is cut
+  short — raise both.
 - **Mongo state follows the cluster, not single heartbeats**: with the
-  default read preference, `failed` while no server takes writes; with a
-  secondary-friendly read preference, while no server can serve reads; on a
-  direct connection, while that server is down. The `fail` error names the
-  driver's own server error (auth, TLS, DNS…) in its message and `cause`.
-  `ping()` runs under the client's read preference.
+  default read preference, `failed` while no server takes writes; with
+  `readPreference: secondary` on a replica set, while no secondary is up (a
+  primary alone can't serve it); with any other read preference, while no
+  server can serve reads; on a direct connection, while that server is down.
+  The `fail` error names the driver's own server errors (auth, TLS, DNS…) in
+  its message and `cause` — every server's, by address (an `AggregateError`
+  when there are several). `ping()` runs under the client's read preference,
+  **the first `connect()` too**: with `readPreference: secondary` and no
+  secondary up, `connect()` waits `serverSelectionTimeoutMS` (default
+  10000 ms) and rejects, where 0.0.1 booted on the primary alone and then
+  failed every secondary read.
 - **`setting()` bounds** (every numeric option and env var): explicit numbers
   are used as given (no `parseInt` round trip — `1e21` stayed `1`, `2.9`
   became `2`, `Infinity` became the default); env values must be plain
@@ -58,11 +70,20 @@ Behaviour changes — read before upgrading from 0.0.1.
   setting's maximum are clamped with a warning (a `HEALTH_TIMEOUT_MS` past
   2^31 − 1 used to fail every health check). `Infinity` means "no limit" for
   `health.timeout` and `close.timeout` and "manual trial only" for
-  `health.cooldown`.
+  `health.cooldown`. An explicit value that isn't a number (`null`, `true`)
+  falls back to the default with a warning; an explicit string is read like
+  an env value (`'5000'` → 5000, `'30s'` → the default) — a string cooldown
+  used to be concatenated into the breaker's clock. Timers in ms
+  (`health.timeout`, `recover.every`, `close.timeout`) are whole numbers:
+  fractions round down, and a value between 0 and 1 falls back to the
+  default with a warning (`recover.every: 0.5` was a 1 ms loop,
+  `health.timeout: 0.4` failed every check).
 - A manual `breaker.open()` logs "circuit open — opened manually" instead of
   "after 0 failed health checks".
 - An extra's `health()` no longer opens its driver while its connector is
-  not ready.
+  not ready. Until its first open it reports `NOT_READY` (`kafka/producer:
+  kafka is connecting`) without counting a failed check, so a readiness probe
+  during boot no longer trips the extra's circuit.
 
 ### Known
 
