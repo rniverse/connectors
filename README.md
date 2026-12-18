@@ -38,7 +38,7 @@ Add the optional peers only for the connectors you use:
 | `@rniverse/connectors/mongo` | `MongoConnector` — mongodb only |
 | `@rniverse/connectors/kafka` | `KafkaConnector`, `KafkaProducer`, `KafkaConsumer`, kafkajs handler types — kafkajs only |
 | `@rniverse/connectors/shared` | `Link`, `Connector`, `LinkError`, `HealthCheck`, shared types |
-| `@rniverse/connectors` | everything (loads every driver, so needs both optional peers) |
+| `@rniverse/connectors` | the same as `/shared` — no driver (since 0.1.0; it used to re-export every driver) |
 
 Every connector subpath also re-exports `LinkError` and the shared types.
 
@@ -93,7 +93,7 @@ health — it never destroys a driver object to "recover" it.
 link.name                     // required; unique within its connector
 link.state                    // 'idle' | 'connecting' | 'ready' | 'failed' | 'closed'
 link.connect()                // creates + connects the driver object; a no-op once there is one
-link.close()                  // closes its extra connections first, then itself
+link.close()                  // closes its extra connections first (together), then itself
 link.ping()                   // one raw check → Result; never throws
 link.health({ trial? })       // time-limited, retried ping + breaker → Result; never throws
 link.getInstance()            // raw driver object (see below)
@@ -132,6 +132,17 @@ A second listener with the same name for the same event throws
 breaks the link or the listeners after it. `on('connect', …)` on a link that's
 already `ready` runs the handler once, right away — registration order never
 loses a connect.
+
+**`close()`** — while it runs, the link refuses to come back: `health()`
+fails `NOT_READY` without connecting, `connect()` rejects `NOT_READY`
+(`closing`), a health check already in flight can't reopen it, and an extra
+can't open while its connector is closing. Once it resolves the state is
+`closed` and there is no driver object, so `getInstance()` throws;
+`connect()` after that reopens with a fresh one. Each driver gets
+`close.timeout` ms to shut (see Settings); past it the link is `closed`
+anyway, the error is logged and the driver finishes in the background (a
+kafkajs consumer waits for its in-flight `eachMessage`). Concurrent `close()`
+calls share one.
 
 **`getInstance()`** works as soon as the driver object exists — once
 `connect()` has resolved — **whatever the state**. It throws `LinkError`
@@ -177,7 +188,13 @@ noticed back.
   to its driver; a `closed` one is skipped (the owner closed it on purpose).
 - **An extra's `connect()` before its connector is `ready`** logs a warning
   (`kafka/notifier: waiting — kafka is connecting`) and returns — no throw,
-  no wait; the connector connects it later.
+  no wait; the connector connects it later. That holds for a `closed` extra
+  too: it goes back to `idle` and comes up with its connector (not while the
+  connector is closing).
+- **An extra's `health()` before its first open**, while its connector isn't
+  `ready`, returns `NOT_READY` (`kafka/notifier: kafka is connecting`)
+  without counting a failed check — a readiness probe during boot doesn't
+  trip its circuit.
 - **Their state follows the connector down and back — state only.** Connector
   → `failed`: each `ready` / `connecting` extra → `failed` (`fail`), nothing
   torn down. Connector `ready` again: each goes back to what it was (`recover`).
@@ -201,18 +218,36 @@ noticed back.
 
 Every setting: explicit option → env var → default.
 
-| Setting | Option | Env var | Default |
-|---|---|---|---|
-| App name shown to the server | `appName` | `INSTANCE_NAME` | **none — required** (`MISSING_APP_NAME`) |
-| Pings per health check | `health.attempts` | `MAX_HEALTH_RETRIES` | 3 |
-| Ping timeout | `health.timeout` | `HEALTH_TIMEOUT_MS` | 2000 ms |
-| Failed checks to open the circuit | `health.threshold` | `CIRCUIT_THRESHOLD` | 3 |
-| Circuit cooldown | `health.cooldown` | `CIRCUIT_COOLDOWN_MS` | 30000 ms |
-| Recover timer | `recover.every` | `RECOVER_EVERY_MS` | off |
-| Postgres close grace | `closeTimeout` | `SQL_CLOSE_TIMEOUT_S` | 5 s |
+| Setting | Option | Env var | Default | Range |
+|---|---|---|---|---|
+| App name shown to the server | `appName` | `INSTANCE_NAME` | **none — required** (`MISSING_APP_NAME`) | |
+| Pings per health check | `health.attempts` | `MAX_HEALTH_RETRIES` | 3 | 1–100, whole |
+| Ping timeout | `health.timeout` | `HEALTH_TIMEOUT_MS` | 2000 ms | ≤ 2147483647, whole; `0` / `Infinity` = no limit |
+| Failed checks to open the circuit | `health.threshold` | `CIRCUIT_THRESHOLD` | 3 | ≥ 1, whole |
+| Circuit cooldown | `health.cooldown` | `CIRCUIT_COOLDOWN_MS` | 30000 ms | `Infinity` = only a manual trial |
+| Recover timer | `recover.every` | `RECOVER_EVERY_MS` | off (0) | ≤ 2147483647, whole |
+| Close wait (whole `close()`) | `close.timeout` (connector) | `CLOSE_TIMEOUT_MS` | 10000 ms | ≤ 2147483647, whole; `0` / `Infinity` = no limit |
+| Postgres close grace | `closeTimeout` | `SQL_CLOSE_TIMEOUT_S` | 5 s | ≤ 2147483; cut short by `close.timeout` |
+| Postgres statement timeout | `statementTimeout` | `SQL_STATEMENT_TIMEOUT_MS` | **off** (0 = not sent) | ≤ 2147483647 |
+
+An explicit number is used as given (fractions too, except where the table
+says whole: those round down). An env value — or an explicit string — must be
+a plain number (`2000`, `1e4`, `Infinity`): anything else (`30s`) is ignored
+with a warning and the default applies; so is an explicit value that isn't a
+number (`null`, `true`). A whole-number setting between 0 and 1 (`0.5`)
+would round to 0 (off / no limit), so it too falls back to the default, with
+a warning. Below the range → its minimum; above → its maximum, with a
+warning (a timer past 2147483647 ms would fail every time); `Infinity` only
+where the table says it means something.
+
+`close.timeout` bounds the whole `close()`: the extras (together) and then
+the connector's own driver share one deadline. The Postgres close grace runs
+inside it, so a `SQL_CLOSE_TIMEOUT_S` longer than `close.timeout` is cut
+short — raise both. With `cooldown: Infinity` an open circuit's
+`breaker.remaining` is `Infinity`, which `JSON.stringify` writes as `null`.
 
 Extra connections use their connector's `health` settings unless given their
-own. URLs are handed to the driver as given — never parsed.
+own, and always its `close.timeout`. URLs are handed to the driver as given — never parsed.
 
 ---
 
@@ -228,6 +263,7 @@ new PostgresConnector<TSchema>({
   schema?: TSchema,                   // drizzle schema → db.query.* relational queries
   appName?: string,                   // application_name
   closeTimeout?: number,              // seconds
+  statementTimeout?: number,          // ms; default off — see below
   connection?: Record<string, string | number | boolean>,   // raw server settings
   listeners?: { name: string, channel: string, health? }[],
   health?, recover?,
@@ -238,6 +274,21 @@ new PostgresConnector<TSchema>({
 |---|---|
 | `getInstance()` | drizzle db (typed by `schema`); `$client` is postgres.js |
 | `listeners.get(name)` | → `PostgresListener`, LISTEN on its own connection; each NOTIFY is a `message` event — payload parsed as JSON when it parses, else the raw string |
+
+**`statementTimeout`** (env `SQL_STATEMENT_TIMEOUT_MS`) — off by default.
+When set, it is sent as the `statement_timeout` startup parameter on every
+connection (pool and listeners), so the server cancels any statement that
+runs longer (`57014 query_canceled`) — `SELECT … FOR UPDATE` waits,
+`CREATE INDEX` and long migrations included. `0` (the default) means **not
+sent**: the server's default applies, i.e. a `statement_timeout` set on the
+role or database (`ALTER ROLE … SET statement_timeout = '30s'`) if any, else
+none. It does not force "no limit" over such a default; for that pass
+`connection: { statement_timeout: '0' }` — a string, since postgres.js drops
+falsy values. **PgBouncer** (e.g. Aiven connection pools) rejects startup
+parameters it doesn't know, so every connection fails with it set: leave it
+off there and put the timeout on the role or database, or add
+`statement_timeout` to PgBouncer's `ignore_startup_parameters` (which accepts
+the connection and drops the setting).
 
 `ping()`: `SELECT 1`. A listener re-LISTENs by itself after a dropped
 connection (postgres.js) and goes `ready` again; postgres.js exposes no state
@@ -287,8 +338,22 @@ new MongoConnector({
 | `getInstance()` | the `MongoClient` |
 | `db(name?)` | a `Db` on the same pool — default `database`, else the URL's |
 
-No extra connections. `ping()`: `admin().ping()`. State follows the driver's
-server heartbeats (a failed one → `failed`, the next good one → `recover`).
+No extra connections. `ping()`: `admin().ping()` under the client's read
+preference. State follows the driver's view of the whole cluster
+(`topologyDescriptionChanged`), not single heartbeats: with the default
+`readPreference: primary`, `failed` while no server takes writes; with
+`readPreference: secondary` on a replica set, `failed` while no secondary is
+up (the primary alone can't serve it); with any other read preference,
+`failed` while no server can serve reads; on a direct connection
+(`directConnection=true`), `failed` while that one server is down. `ready`
+again (`recover`) once it can. The `fail` error names the driver's own server
+errors (auth, TLS, DNS, refused…) in its message and `cause`, every server's
+by address (an `AggregateError` when there are several). The first
+`connect()` pings under the read preference too: with `readPreference:
+secondary` and no secondary up it waits `serverSelectionTimeoutMS` (default
+10000 ms) and rejects, rather than booting on a cluster that can't serve the
+reads it was configured for. Tag sets and `maxStalenessSeconds` are not part
+of the state rule: a secondary that doesn't match them still counts.
 
 ## KafkaConnector — `/kafka`
 
@@ -311,7 +376,7 @@ new KafkaConnector({
 |---|---|
 | `getInstance()` | the kafkajs `Kafka` |
 | `admin()` | the connector's own admin connection |
-| `producers.get(name)` | → `KafkaProducer`; `ready` on connect |
+| `producers.get(name)` | → `KafkaProducer`; `ready` on connect — idempotent by default, see below |
 | `consumers.get(name)` | → `KafkaConsumer`; `ready` on connect — subscribe + run in its `connect` listener |
 
 **kafkajs owns consumer recovery.** After a crash it restarts the same consumer
@@ -323,6 +388,26 @@ the owner decides (`close()` + `connect()` for a fresh consumer). kafkajs
 disconnects before reporting a crash, so a `DISCONNECT` alone is `connecting`;
 stop a consumer with `close()`, not the raw `disconnect()`. A rebalance is
 logged, not a state. `health.timeout` bounds our wait, not kafkajs's calls.
+
+**Producers are idempotent by default** (`idempotent: true`,
+`maxInFlightRequests: 1`, `retry: { retries: 5 }`), so a broker retry never
+writes a message twice. kafkajs's constraints come with it:
+
+- every `send()` must use `acks: -1` (the default) — `acks: 0` or `acks: 1`
+  rejects with `KafkaJSNonRetriableError`. Pass `idempotent: false` on the
+  producer to use them.
+- more than one request in flight can reorder messages on a retry; a
+  producer configured that way is logged as a warning.
+- retries are bounded (5, about 10 s of backoff plus `requestTimeout` per
+  attempt) so a send can't hang its caller while the cluster is down. kafkajs
+  logs "Limiting retries for the idempotent producer may invalidate EoS
+  guarantees" for each producer because of it: a send that runs out of
+  retries rejects, and resending it can write the message twice. Pass
+  `retry: { retries: Number.MAX_SAFE_INTEGER }` for kafkajs's unbounded
+  retries (no warning).
+
+A setting given as `undefined` keeps the default. kafkajs 2.2.4 also logs a
+`TimeoutNegativeWarning` on connect; it is harmless and needs a kafkajs fix.
 
 ---
 

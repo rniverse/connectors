@@ -12,6 +12,11 @@ import type {
 	PostgresSchema,
 } from './postgres.type';
 
+// statement_timeout is a Postgres int: ms up to 2^31 − 1 (~24.8 days).
+const MAX_STATEMENT_TIMEOUT_MS = 2_147_483_647;
+// postgres.js waits up to `timeout` seconds on a setTimeout: keep it valid.
+const MAX_CLOSE_TIMEOUT_S = Math.floor(MAX_STATEMENT_TIMEOUT_MS / 1000);
+
 /**
  * One Postgres database: a postgres.js pool behind a drizzle db. Another
  * database = another connector. Extra connections: `listeners` (config).
@@ -22,6 +27,7 @@ export class PostgresConnector<
 	private readonly config: PostgresConfig<TSchema>;
 	private readonly appName: string;
 	private readonly closeTimeout: number;
+	private readonly statementTimeout: number;
 
 	constructor(config: PostgresConfig<TSchema>) {
 		super(config);
@@ -31,7 +37,17 @@ export class PostgresConnector<
 			value: config.closeTimeout,
 			env: 'SQL_CLOSE_TIMEOUT_S',
 			min: 0,
+			max: MAX_CLOSE_TIMEOUT_S,
 			fallback: 5,
+		});
+		this.statementTimeout = setting({
+			value: config.statementTimeout,
+			env: 'SQL_STATEMENT_TIMEOUT_MS',
+			min: 0,
+			max: MAX_STATEMENT_TIMEOUT_MS,
+			integer: true,
+			// Off unless asked for: a startup parameter breaks PgBouncer pools.
+			fallback: 0,
 		});
 		for (const { channel, ...link } of config.listeners ?? []) {
 			this.__adopt(
@@ -49,7 +65,11 @@ export class PostgresConnector<
 	}
 
 	protected async __open(): Promise<PostgresDatabase<TSchema>> {
-		const sql = client({ config: this.config, appName: this.appName });
+		const sql = client({
+			config: this.config,
+			appName: this.appName,
+			statementTimeout: this.statementTimeout,
+		});
 		try {
 			await sql`SELECT 1`;
 		} catch (error) {

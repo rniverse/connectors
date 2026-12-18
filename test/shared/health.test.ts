@@ -14,6 +14,7 @@ function fakeTarget() {
 		connects: 0,
 		pings: 0,
 		trips: 0,
+		tripError: undefined as unknown,
 		async connect() {
 			target.connects++;
 		},
@@ -25,8 +26,9 @@ function fakeTarget() {
 				return { ok: false, error: new Error('down') };
 			return { ok: true };
 		},
-		trip() {
+		trip(options: { error: unknown }) {
 			target.trips++;
+			target.tripError = options.error;
 		},
 	};
 	return target;
@@ -265,5 +267,79 @@ describe('HealthCheck — how a retried check ended', () => {
 		expect(
 			info.mock.calls.some((call) => String(call[0]).includes('passed on')),
 		).toBe(false);
+	});
+});
+
+describe('HealthCheck — settings at the edges', () => {
+	test('a timeout past the timer limit is clamped, not a RangeError on every check', async () => {
+		const target = fakeTarget();
+		const health = new HealthCheck({
+			name: 'Fake',
+			target,
+			health: { ...quick, timeout: 3_000_000_000, threshold: 1 },
+		});
+		expect((await health.check()).ok).toBe(true);
+		expect(health.state).toBe('closed');
+	});
+
+	test('timeout: Infinity means no limit, not the 2000 ms default', async () => {
+		const target = fakeTarget();
+		const health = new HealthCheck({
+			name: 'Fake',
+			target,
+			health: { attempts: 1, timeout: Number.POSITIVE_INFINITY },
+		});
+		// Was parsed as garbage and replaced by the 2000 ms default.
+		expect((health as unknown as { timeout: number }).timeout).toBe(
+			Number.POSITIVE_INFINITY,
+		);
+		expect((await health.check()).ok).toBe(true);
+	});
+
+	test('a sub-millisecond timeout falls back to the default instead of failing every check', async () => {
+		const target = fakeTarget();
+		const warn = spyOn(log, 'warn').mockImplementation(() => {});
+		try {
+			const health = new HealthCheck({
+				name: 'Fake',
+				target,
+				health: { attempts: 1, timeout: 0.4 },
+			});
+			// 0.4 ms cut off every ping that takes a tick; 0 would mean no limit.
+			expect((health as unknown as { timeout: number }).timeout).toBe(2_000);
+			target.ping = async () => {
+				await sleep(5);
+				return { ok: true };
+			};
+			expect((await health.check()).ok).toBe(true);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	test('cooldown: Infinity keeps the circuit open until a manual trial', async () => {
+		const target = fakeTarget();
+		target.mode = 'fail';
+		const health = new HealthCheck({
+			name: 'Fake',
+			target,
+			health: { ...quick, threshold: 1, cooldown: Number.POSITIVE_INFINITY },
+		});
+		await health.check();
+		expect(health.state).toBe('open');
+		expect(health.breaker.remaining).toBe(Number.POSITIVE_INFINITY);
+	});
+
+	test('a manual breaker.open() says so instead of "after 0 failed health checks"', () => {
+		const target = fakeTarget();
+		const warn = spyOn(log, 'warn').mockImplementation(() => {});
+		try {
+			const health = new HealthCheck({ name: 'Fake', target, health: quick });
+			health.breaker.open({ ms: 1_000 });
+			expect(String(target.tripError)).toContain('opened manually');
+			expect(String(target.tripError)).not.toContain('0 failed');
+		} finally {
+			warn.mockRestore();
+		}
 	});
 });
