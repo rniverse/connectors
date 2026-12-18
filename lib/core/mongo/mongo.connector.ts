@@ -7,25 +7,44 @@ import { type Db, MongoClient, type MongoClientOptions } from 'mongodb';
 import { options } from './mongo.helper';
 import type { MongoConfig } from './mongo.type';
 
-/** True when at least one server in the cluster accepts writes. */
-export function writable(description: {
-	servers: Map<string, { isWritable: boolean }>;
-}): boolean {
-	for (const server of description.servers.values()) {
-		if (server.isWritable) return true;
-	}
-	return false;
-}
+/** What `usable` reads of one server (a driver `ServerDescription`). */
+type ServerView = {
+	isWritable: boolean;
+	isReadable: boolean;
+	error?: unknown;
+};
+
+/** What `usable` reads of the cluster (a driver `TopologyDescription`). */
+type ClusterView = { type: string; servers: Map<string, ServerView> };
 
 /**
- * One Mongo cluster — `getInstance()` is the `MongoClient`. Many databases on
- * the same pool via `db(name)`; no extra connections to track.
+ * Whether the cluster can serve this connector the way it is configured:
  *
- * State follows the driver's view of the whole cluster: `failed` while no
- * server can take writes, `ready` again once one can (`recover`). Not the
- * per-server heartbeats: on a replica set one secondary missing a heartbeat
- * is normal and does not make the cluster unusable.
+ * - a direct connection (`Single`) — the one server is up, whatever its role
+ *   (the driver reads from a secondary there, and so does `ping()`);
+ * - `readPreference` primary (the default) — some server takes writes;
+ * - any other read preference — some server can serve reads, so a replica
+ *   set without a primary does not flap between `failed` and `ready`.
  */
+export function usable(
+	description: ClusterView,
+	options: { mode: string },
+): boolean {
+	const servers = [...description.servers.values()];
+	if (description.type !== 'Single' && options.mode === 'primary') {
+		return servers.some((server) => server.isWritable);
+	}
+	return servers.some((server) => server.isReadable);
+}
+
+/** Why the cluster isn't usable: the first server error the driver kept. */
+function reason(description: ClusterView): Error | undefined {
+	for (const server of description.servers.values()) {
+		if (server.error instanceof Error) return server.error;
+	}
+	return undefined;
+}
+
 export class MongoConnector extends Connector<MongoClient> {
 	private readonly url: string;
 	private readonly database: string | undefined;
@@ -49,20 +68,30 @@ export class MongoConnector extends Connector<MongoClient> {
 	protected async __open(): Promise<MongoClient> {
 		const epoch = this.__epoch();
 		const client = new MongoClient(this.url, this.settings);
+		const mode = client.readPreference.mode;
 		client.on('topologyDescriptionChanged', (event) => {
-			if (writable(event.newDescription)) {
+			const description = event.newDescription;
+			if (usable(description, { mode })) {
 				this.__mark({ state: 'ready', epoch });
 				return;
 			}
+			const cause = reason(description);
+			const what =
+				mode === 'primary' && description.type !== 'Single'
+					? 'no server can take writes'
+					: `no server can serve reads (readPreference ${mode})`;
 			this.__mark({
 				state: 'failed',
 				epoch,
-				error: new Error(`${this.label}: no server can take writes`),
+				error: new Error(
+					`${this.label}: ${what}${cause ? ` — ${cause.message}` : ''}`,
+					{ cause },
+				),
 			});
 		});
 		try {
 			await client.connect();
-			await client.db(this.database).admin().ping();
+			await this.__pingWith({ client });
 		} catch (error) {
 			await client.close().catch(() => {});
 			throw error;
@@ -79,7 +108,16 @@ export class MongoConnector extends Connector<MongoClient> {
 	}): Promise<Result<unknown>> {
 		return {
 			ok: true,
-			data: await options.instance.db(this.database).admin().ping(),
+			data: await this.__pingWith({ client: options.instance }),
 		};
+	}
+
+	/** `ping` under the client's read preference, so it agrees with `usable`. */
+	private __pingWith(options: { client: MongoClient }) {
+		const { client } = options;
+		return client
+			.db(this.database)
+			.admin()
+			.ping({ readPreference: client.readPreference });
 	}
 }

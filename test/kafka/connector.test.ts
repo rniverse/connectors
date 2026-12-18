@@ -215,6 +215,17 @@ describe('KafkaConnector', () => {
 		).toThrow(LinkError);
 	});
 
+	test('producers are idempotent by default: acks must stay -1 (kafkajs rejects acks: 1)', async () => {
+		const { producer } = declared();
+		await connector!.connect();
+		await until(() => producer.state === 'ready');
+		const raw = producer.getInstance();
+		await raw.send({ topic: TOPIC, messages: [{ value: 'all' }] });
+		await expect(
+			raw.send({ topic: TOPIC, acks: 1, messages: [{ value: 'one' }] }),
+		).rejects.toMatchObject({ name: 'KafkaJSNonRetriableError' });
+	}, 30_000);
+
 	test('producer connect() before the connector is ready waits — no throw, stays idle', async () => {
 		const { producer } = declared();
 		await producer.connect();

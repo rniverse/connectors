@@ -42,9 +42,22 @@ export type PostgresConfig<TSchema extends PostgresSchema = PostgresSchema> =
 		/** `application_name`. Required: this, else the `INSTANCE_NAME` env var. */
 		appName?: string;
 		/**
-		 * Milliseconds one statement may run before the server cancels it.
-		 * Env `SQL_STATEMENT_TIMEOUT_MS`, default 30000; 0 turns it off. A
-		 * `statement_timeout` in `connection` wins over both.
+		 * Milliseconds one statement may run before the server cancels it
+		 * (`statement_timeout`, sent as a startup parameter on every pool
+		 * connection, listeners included). Env `SQL_STATEMENT_TIMEOUT_MS`.
+		 *
+		 * Default `0` = **not sent**: the server's default applies — the role's
+		 * or database's `statement_timeout` if one is set (`ALTER ROLE … SET`),
+		 * else none. `0` does not force "no limit" over such a default; for
+		 * that pass `connection: { statement_timeout: '0' }` (a string:
+		 * postgres.js drops falsy values). At most 2147483647; fractions round
+		 * down. A `statement_timeout` in `connection` wins over both.
+		 *
+		 * PgBouncer rejects startup parameters it doesn't know ("unsupported
+		 * startup parameter"), so with a PgBouncer pool (e.g. Aiven's) leave
+		 * this off and set the timeout on the role or database instead — or
+		 * list `statement_timeout` in PgBouncer's `ignore_startup_parameters`,
+		 * which accepts the connection but drops the setting.
 		 */
 		statementTimeout?: number;
 		/** Seconds `close()` waits for in-flight queries. Env `SQL_CLOSE_TIMEOUT_S`, default 5. */

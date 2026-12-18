@@ -1,18 +1,196 @@
-// test/mongo/topology.test.ts — no server needed.
+// test/mongo/topology.test.ts — the cluster state rule, then the connector's
+// live state through a TCP proxy the test can kill.
 
-import { describe, expect, test } from 'bun:test';
-import { writable } from '@core/mongo/mongo.connector';
+import { afterEach, describe, expect, test } from 'bun:test';
+import { MongoConnector } from '@core/mongo';
+import { usable } from '@core/mongo/mongo.connector';
+import { sleep } from '@rniverse/utils/generic';
+import type { Socket, TCPSocketListener } from 'bun';
 
-const cluster = (...flags: boolean[]) => ({
-	servers: new Map(flags.map((isWritable, i) => [`s${i}`, { isWritable }])),
+type Role = 'primary' | 'secondary' | 'unknown';
+
+const cluster = (type: string, ...roles: Role[]) => ({
+	type,
+	servers: new Map(
+		roles.map((role, i) => [
+			`s${i}`,
+			{
+				isWritable: role === 'primary',
+				isReadable: role !== 'unknown',
+			},
+		]),
+	),
 });
 
-describe('mongo cluster state', () => {
+describe('mongo cluster state (usable)', () => {
+	const primary = { mode: 'primary' };
+
 	test('a primary with a secondary that missed a heartbeat is still usable', () => {
-		expect(writable(cluster(true, false, false))).toBe(true);
+		expect(
+			usable(
+				cluster('ReplicaSetWithPrimary', 'primary', 'secondary', 'unknown'),
+				primary,
+			),
+		).toBe(true);
 	});
 
-	test('no primary means the cluster cannot take writes', () => {
-		expect(writable(cluster(false, false))).toBe(false);
+	test('readPreference primary: no primary means unusable', () => {
+		expect(
+			usable(cluster('ReplicaSetNoPrimary', 'secondary', 'unknown'), primary),
+		).toBe(false);
 	});
+
+	test('a secondary read preference is served by a secondary alone — no flapping', () => {
+		for (const mode of ['secondary', 'secondaryPreferred', 'nearest']) {
+			expect(
+				usable(cluster('ReplicaSetNoPrimary', 'secondary', 'unknown'), {
+					mode,
+				}),
+			).toBe(true);
+		}
+		expect(
+			usable(cluster('ReplicaSetNoPrimary', 'unknown', 'unknown'), {
+				mode: 'secondary',
+			}),
+		).toBe(false);
+	});
+
+	test('a direct connection to a secondary is usable; to a down server it is not', () => {
+		expect(usable(cluster('Single', 'secondary'), primary)).toBe(true);
+		expect(usable(cluster('Single', 'unknown'), primary)).toBe(false);
+	});
+});
+
+// ── live: MongoConnector through a proxy that can drop every connection ──
+
+const MONGO = new URL(
+	process.env.MONGODB_TEST_URL || 'mongodb://localhost:57017',
+);
+const UPSTREAM = {
+	hostname: MONGO.hostname,
+	port: Number(MONGO.port || 27017),
+};
+
+type Pipe = { up: Socket<Pipe> | null; queued: Uint8Array[] };
+
+/** A TCP proxy to the test Mongo. `stop()` drops every connection. */
+class TcpProxy {
+	private server: TCPSocketListener<Pipe> | null = null;
+	private readonly sockets = new Set<Socket<Pipe>>();
+	port = 0;
+
+	start(): void {
+		this.server = Bun.listen<Pipe>({
+			hostname: '127.0.0.1',
+			port: this.port,
+			socket: {
+				open: (client) => {
+					client.data = { up: null, queued: [] };
+					this.sockets.add(client);
+					Bun.connect<Pipe>({
+						...UPSTREAM,
+						socket: {
+							open: (up) => {
+								up.data = { up: client, queued: [] };
+								this.sockets.add(up);
+								client.data.up = up;
+								for (const chunk of client.data.queued) up.write(chunk);
+								client.data.queued = [];
+							},
+							data: (_up, chunk) => {
+								client.write(chunk);
+							},
+							close: () => {
+								client.end();
+							},
+							error: () => {
+								client.end();
+							},
+						},
+					}).catch(() => {
+						client.end();
+					});
+				},
+				data: (client, chunk) => {
+					if (client.data.up) client.data.up.write(chunk);
+					else client.data.queued.push(new Uint8Array(chunk));
+				},
+				close: (client) => {
+					client.data.up?.end();
+				},
+				error: (client) => {
+					client.data.up?.end();
+				},
+			},
+		});
+		this.port = this.server.port;
+	}
+
+	stop(): void {
+		this.server?.stop(true);
+		this.server = null;
+		for (const socket of this.sockets) socket.terminate();
+		this.sockets.clear();
+	}
+}
+
+async function until(check: () => boolean, ms = 10_000) {
+	const started = Date.now();
+	while (!check()) {
+		if (Date.now() - started > ms) throw new Error('until: timed out');
+		await sleep(25);
+	}
+}
+
+describe('MongoConnector — live cluster state', () => {
+	let proxy: TcpProxy | undefined;
+	let connector: MongoConnector | undefined;
+
+	afterEach(async () => {
+		await connector?.close();
+		proxy?.stop();
+		connector = undefined;
+		proxy = undefined;
+	});
+
+	test('the server going away → failed with its reason; back → recover, same client', async () => {
+		proxy = new TcpProxy();
+		proxy.start();
+		connector = new MongoConnector({
+			name: 'mongo-proxy',
+			url: `mongodb://127.0.0.1:${proxy.port}/testdb?directConnection=true&heartbeatFrequencyMS=500`,
+			appName: 'topology-test',
+			options: { serverSelectionTimeoutMS: 1_000, connectTimeoutMS: 1_000 },
+		});
+		const events: string[] = [];
+		let failure: unknown;
+		connector.on('fail', {
+			name: 'test',
+			handler: ({ error }) => {
+				events.push('fail');
+				failure = error;
+			},
+		});
+		connector.on('recover', {
+			name: 'test',
+			handler: () => {
+				events.push('recover');
+			},
+		});
+		await connector.connect();
+		const client = connector.getInstance();
+		expect(connector.state).toBe('ready');
+
+		proxy.stop();
+		await until(() => connector?.state === 'failed');
+		expect(events).toEqual(['fail']);
+		// The driver's own error (a network error here) — not just "no server".
+		expect((failure as Error).cause).toBeInstanceOf(Error);
+
+		proxy.start();
+		await until(() => connector?.state === 'ready');
+		expect(events).toEqual(['fail', 'recover']);
+		expect(connector.getInstance()).toBe(client);
+		expect((await connector.health()).ok).toBe(true);
+	}, 30_000);
 });
