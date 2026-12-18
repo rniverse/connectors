@@ -1,5 +1,6 @@
 // lib/shared/health.ts
 
+import { MAX_TIMER_MS } from '@rniverse/utils/generic';
 import { log } from '@rniverse/utils/logger';
 import {
 	type BreakerState,
@@ -15,6 +16,9 @@ import type {
 	HealthCheckOptions,
 	HealthTarget,
 } from './shared.type';
+
+/** Pings per check can't exceed this — a bigger value is clamped, with a warning. */
+const MAX_ATTEMPTS = 100;
 
 /** A ping that resolved `{ ok: false }` is as much a failure as one that threw. */
 const failed = (result: Outcome<unknown>): boolean =>
@@ -49,12 +53,17 @@ export class HealthCheck<T = unknown> {
 			value: health.attempts,
 			env: 'MAX_HEALTH_RETRIES',
 			min: 1,
+			max: MAX_ATTEMPTS,
+			integer: true,
 			fallback: 3,
 		});
 		this.timeout = setting({
 			value: health.timeout,
 			env: 'HEALTH_TIMEOUT_MS',
 			min: 0,
+			max: MAX_TIMER_MS,
+			infinite: true,
+			integer: true,
 			fallback: 2_000,
 		});
 		this.breaker = new CircuitBreaker({
@@ -62,22 +71,30 @@ export class HealthCheck<T = unknown> {
 				value: health.threshold,
 				env: 'CIRCUIT_THRESHOLD',
 				min: 1,
+				max: Number.MAX_SAFE_INTEGER,
+				integer: true,
 				fallback: 3,
 			}),
 			cooldown: setting({
 				value: health.cooldown,
 				env: 'CIRCUIT_COOLDOWN_MS',
 				min: 0,
+				// The breaker compares times — no timer — so any length, and
+				// Infinity (no automatic trial), is fine.
+				infinite: true,
 				fallback: 30_000,
 			}),
 			trips: failed,
 			on: {
 				open: ({ failures }) => {
-					log.warn({ failures }, `${this.name} circuit open`);
+					// `breaker.open()` by the owner opens it with no failures counted.
+					const why =
+						failures > 0
+							? `after ${failures} failed health checks`
+							: 'opened manually';
+					log.warn({ failures }, `${this.name} circuit open — ${why}`);
 					this.target.trip({
-						error: new Error(
-							`${this.name}: circuit open after ${failures} failed health checks`,
-						),
+						error: new Error(`${this.name}: circuit open ${why}`),
 					});
 				},
 				close: () => log.info(`${this.name} circuit closed — healthy again`),

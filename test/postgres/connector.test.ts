@@ -2,7 +2,8 @@
 // Connector + listener lifecycle (queries live in queries.test.ts / drizzle.test.ts).
 
 import { afterEach, describe, expect, test } from 'bun:test';
-import { PostgresConnector } from '@core/postgres';
+import { PostgresConnector, postgres } from '@core/postgres';
+import { client } from '@core/postgres/postgres.helper';
 import { sleep } from '@rniverse/utils/generic';
 import { LinkError } from '@shared/errors';
 import { eq } from 'drizzle-orm';
@@ -11,6 +12,17 @@ import { integer, pgTable, text } from 'drizzle-orm/pg-core';
 const URL =
 	process.env.POSTGRES_TEST_URL ||
 	'postgres://tester:tester@localhost:55433/tester';
+
+// Every connection below is derived from URL, so the suite runs against
+// whatever POSTGRES_TEST_URL points at (docker compose or a local server).
+const TARGET = new globalThis.URL(URL);
+const withPassword = (password: string) => {
+	const url = new globalThis.URL(URL);
+	url.password = password;
+	return url.toString();
+};
+// Port 1 is reserved and refused on any normal host: a connect that must fail.
+const CLOSED_PORT_URL = 'postgres://nope:nope@127.0.0.1:1/nope';
 
 const appNameOf = async (c: PostgresConnector) => {
 	const rows = await c.getInstance()
@@ -49,8 +61,8 @@ describe('PostgresConnector', () => {
 	test('url and fields combine — fields override the URL, never parsed out of it', async () => {
 		connector = new PostgresConnector({
 			name: 'pg',
-			url: 'postgres://tester:WRONG@localhost:55433/tester',
-			password: 'tester', // overrides the URL's wrong password
+			url: withPassword('WRONG'),
+			password: decodeURIComponent(TARGET.password), // overrides the URL's wrong password
 		});
 		await connector.connect();
 		expect(connector.state).toBe('ready');
@@ -59,11 +71,11 @@ describe('PostgresConnector', () => {
 	test('fields only, no url', async () => {
 		connector = new PostgresConnector({
 			name: 'pg',
-			host: 'localhost',
-			port: 55433,
-			database: 'tester',
-			user: 'tester',
-			password: 'tester',
+			host: TARGET.hostname,
+			port: Number(TARGET.port || 5432),
+			database: TARGET.pathname.slice(1),
+			user: decodeURIComponent(TARGET.username),
+			password: decodeURIComponent(TARGET.password),
 		});
 		await connector.connect();
 		expect(connector.state).toBe('ready');
@@ -73,7 +85,7 @@ describe('PostgresConnector', () => {
 		const events: string[] = [];
 		connector = new PostgresConnector({
 			name: 'pg',
-			url: 'postgres://nope:nope@127.0.0.1:5433/nope',
+			url: CLOSED_PORT_URL,
 			pool: { connectionTimeout: 2 },
 		});
 		connector.on('fail', {
@@ -86,6 +98,116 @@ describe('PostgresConnector', () => {
 		expect(connector.state).toBe('failed');
 		expect(events).toEqual(['fail']);
 		expect(() => connector!.getInstance()).toThrow(LinkError);
+	});
+
+	describe('statement_timeout', () => {
+		const saved = process.env.SQL_STATEMENT_TIMEOUT_MS;
+		afterEach(() => {
+			if (saved === undefined) delete process.env.SQL_STATEMENT_TIMEOUT_MS;
+			else process.env.SQL_STATEMENT_TIMEOUT_MS = saved;
+		});
+
+		test('0 is not sent as a startup parameter — PgBouncer rejects unknown ones', () => {
+			const sql = client({
+				config: { name: 'pg', url: URL },
+				appName: 't',
+				statementTimeout: 0,
+			});
+			expect(sql.options.connection).toEqual({ application_name: 't' });
+		});
+
+		test('not set by default: the server default applies', async () => {
+			delete process.env.SQL_STATEMENT_TIMEOUT_MS;
+			const plain = postgres(URL, { max: 1 });
+			try {
+				const [expected] = await plain`SHOW statement_timeout`;
+				connector = new PostgresConnector({
+					name: 'pg',
+					url: URL,
+					appName: 't',
+				});
+				await connector.connect();
+				const [actual] = await connector.getInstance()
+					.$client`SHOW statement_timeout`;
+				expect(actual).toEqual(expected);
+			} finally {
+				await plain.end();
+			}
+		});
+
+		test('SQL_STATEMENT_TIMEOUT_MS opts in', async () => {
+			process.env.SQL_STATEMENT_TIMEOUT_MS = '45000';
+			connector = new PostgresConnector({ name: 'pg', url: URL, appName: 't' });
+			await connector.connect();
+			const rows = await connector.getInstance()
+				.$client`SHOW statement_timeout`;
+			expect((rows[0] as { statement_timeout: string }).statement_timeout).toBe(
+				'45s',
+			);
+		});
+
+		test('a value past the Postgres maximum is clamped, so the connection still opens', async () => {
+			connector = new PostgresConnector({
+				name: 'pg',
+				url: URL,
+				appName: 't',
+				statementTimeout: 3_000_000_000,
+			});
+			await connector.connect();
+			const rows = await connector.getInstance()
+				.$client`SELECT current_setting('statement_timeout') AS v`;
+			expect((rows[0] as { v: string }).v).not.toBe('0');
+		});
+
+		test('a statement past the limit is cancelled by the server', async () => {
+			connector = new PostgresConnector({
+				name: 'pg',
+				url: URL,
+				appName: 't',
+				statementTimeout: 100,
+			});
+			await connector.connect();
+			const sql = connector.getInstance().$client;
+			await expect(sql`SELECT pg_sleep(1)`).rejects.toMatchObject({
+				code: '57014', // query_canceled
+			});
+		});
+	});
+
+	describe('close() during a health check', () => {
+		test('health() mid-shutdown fails and opens no new pool; no session is left behind', async () => {
+			const app = `connector-test-race-${process.pid}`;
+			connector = new PostgresConnector({ name: 'pg', url: URL, appName: app });
+			await connector.connect();
+			const first = connector.getInstance();
+			// close() waits for this query: a graceful shutdown in progress.
+			const slow = first.$client`SELECT pg_sleep(0.5)`.catch(() => {});
+			await sleep(50);
+			const closing = connector.close();
+			await sleep(50);
+			const result = await connector.health(); // a /health probe mid-shutdown
+			expect(result.ok).toBe(false);
+			await closing;
+			await slow;
+			expect(connector.state).toBe('closed');
+			expect(() => connector!.getInstance()).toThrow(LinkError);
+			const probe = postgres(URL, { max: 1 });
+			try {
+				const sessions = async () =>
+					(
+						await probe<{ n: number }[]>`
+							SELECT count(*)::int AS n FROM pg_stat_activity
+							WHERE application_name = ${app}`
+					)[0]?.n;
+				const started = Date.now();
+				while ((await sessions()) !== 0 && Date.now() - started < 2_000) {
+					await sleep(50);
+				}
+				expect(await sessions()).toBe(0);
+			} finally {
+				await probe.end();
+			}
+		});
 	});
 
 	describe('application_name', () => {

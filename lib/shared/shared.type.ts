@@ -37,13 +37,21 @@ export type Listener<Payload> = {
  * then the default.
  */
 export type HealthOptions = {
-	/** Pings per health check, including the first. Env `MAX_HEALTH_RETRIES`, default 3. */
+	/** Pings per health check, including the first (1–100). Env `MAX_HEALTH_RETRIES`, default 3. */
 	attempts?: number;
-	/** ms each ping (incl. a first connect) may take. Env `HEALTH_TIMEOUT_MS`, default 2000. */
+	/**
+	 * ms each ping (incl. a first connect) may take. Env `HEALTH_TIMEOUT_MS`,
+	 * default 2000; `0` or `Infinity`: no limit; at most 2147483647. Whole ms
+	 * (fractions round down); a value between 0 and 1 is ignored with a
+	 * warning.
+	 */
 	timeout?: number;
 	/** Consecutive failed checks that open the circuit. Env `CIRCUIT_THRESHOLD`, default 3. */
 	threshold?: number;
-	/** ms the circuit stays open before one trial check. Env `CIRCUIT_COOLDOWN_MS`, default 30000. */
+	/**
+	 * ms the circuit stays open before one trial check. Env
+	 * `CIRCUIT_COOLDOWN_MS`, default 30000; `Infinity`: only a manual trial.
+	 */
 	cooldown?: number;
 };
 
@@ -59,9 +67,20 @@ export type LinkOptions = {
 export type ConnectorOptions = LinkOptions & {
 	/**
 	 * Re-check on a timer: `every` ms, connect when there's no driver object
-	 * yet, else `health()`. Env `RECOVER_EVERY_MS`, default off.
+	 * yet, else `health()`. Env `RECOVER_EVERY_MS`, default off (0); at most
+	 * 2147483647. Whole ms (fractions round down); a value between 0 and 1 is
+	 * ignored with a warning.
 	 */
 	recover?: { every?: number };
+	/**
+	 * ms `close()` waits for the drivers to shut before it gives up, logs, and
+	 * marks the link `closed` anyway. One deadline for the whole close: the
+	 * extras (together) and then this connector's own driver share it. Env
+	 * `CLOSE_TIMEOUT_MS`, default 10000; `0` or `Infinity`: wait as long as it
+	 * takes. A whole number of ms (fractions round down); a value between 0
+	 * and 1 is ignored with a warning.
+	 */
+	close?: { timeout?: number };
 };
 
 export type HealthCheckOptions = {
