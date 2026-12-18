@@ -1,6 +1,7 @@
 // test/shared/setting.test.ts
 
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
+import { log } from '@rniverse/utils/logger';
 import { LinkError } from '@shared/errors';
 import { appName, setting } from '@shared/setting';
 
@@ -61,10 +62,58 @@ describe('setting bounds', () => {
 		});
 	});
 
-	test('a non-finite explicit value falls back to the default', () => {
+	test('NaN falls back to the default', () => {
 		expect(
 			setting({ value: Number.NaN, env: 'X_UNSET', min: 0, fallback: 4 }),
 		).toBe(4);
+	});
+
+	const base = { env: 'X_TEST_SETTING', min: 0, fallback: 2_000 };
+
+	test('an explicit number is used as given — no parseInt round trip', () => {
+		withEnv('X_TEST_SETTING', undefined, () => {
+			expect(setting({ ...base, value: 1e21 })).toBe(1e21);
+			expect(setting({ ...base, value: 2.9 })).toBe(2.9);
+			expect(setting({ ...base, value: 2.9, integer: true })).toBe(2);
+		});
+	});
+
+	test('Infinity is kept where it means no limit, else clamped to max', () => {
+		const inf = Number.POSITIVE_INFINITY;
+		expect(setting({ ...base, value: inf, max: 10, infinite: true })).toBe(inf);
+		expect(setting({ ...base, value: inf, max: 10 })).toBe(10);
+		withEnv('X_TEST_SETTING', 'Infinity', () => {
+			expect(setting({ ...base, value: undefined, infinite: true })).toBe(inf);
+		});
+	});
+
+	test('a value above max is clamped to it, from either source', () => {
+		expect(setting({ ...base, value: 3e9, max: 2_147_483_647 })).toBe(
+			2_147_483_647,
+		);
+		withEnv('X_TEST_SETTING', '3000000000', () => {
+			expect(setting({ ...base, value: undefined, max: 2_147_483_647 })).toBe(
+				2_147_483_647,
+			);
+		});
+	});
+
+	test('an env value that is not a plain number is ignored, with a warning', () => {
+		const warn = spyOn(log, 'warn').mockImplementation(() => {});
+		try {
+			withEnv('X_TEST_SETTING', '30s', () => {
+				expect(setting({ ...base, value: undefined })).toBe(2_000);
+			});
+			expect(warn).toHaveBeenCalledTimes(1);
+			withEnv('X_TEST_SETTING', '1e4', () => {
+				expect(setting({ ...base, value: undefined })).toBe(10_000);
+			});
+			withEnv('X_TEST_SETTING', ' ', () => {
+				expect(setting({ ...base, value: undefined })).toBe(2_000);
+			});
+		} finally {
+			warn.mockRestore();
+		}
 	});
 });
 

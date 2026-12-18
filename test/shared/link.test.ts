@@ -22,6 +22,8 @@ class FakeLink extends Link<Driver> {
 	shuts: number[] = [];
 	mode: Mode = 'ok';
 	gate: Promise<void> | null = null;
+	/** While set, a shut waits on it — a slow graceful shutdown. */
+	shutGate: Promise<void> | null = null;
 
 	protected async __open(): Promise<Driver> {
 		this.opens++;
@@ -33,6 +35,7 @@ class FakeLink extends Link<Driver> {
 
 	protected async __shut(options: { instance: Driver }): Promise<void> {
 		this.shuts.push(options.instance.id);
+		if (this.shutGate) await this.shutGate;
 	}
 
 	protected async __ping(): Promise<Result<unknown>> {
@@ -61,6 +64,7 @@ class FakeConnector extends Connector<Driver> {
 	pings = 0;
 	mode: Mode = 'ok';
 	gate: Promise<void> | null = null;
+	shutGate: Promise<void> | null = null;
 	pingDelay = 0;
 	inFlight = 0;
 	maxInFlight = 0;
@@ -78,7 +82,9 @@ class FakeConnector extends Connector<Driver> {
 		if (this.mode === 'fail-open') throw new Error('cannot open');
 		return { id: this.opens };
 	}
-	protected async __shut(): Promise<void> {}
+	protected async __shut(): Promise<void> {
+		if (this.shutGate) await this.shutGate;
+	}
 	protected async __ping(): Promise<Result<unknown>> {
 		this.pings++;
 		this.inFlight++;
@@ -633,5 +639,164 @@ describe('Connector — recover timer', () => {
 		const pings = c.pings;
 		await sleep(40);
 		expect(c.pings).toBe(pings);
+	});
+});
+
+/** A promise and the function that resolves it. */
+function gate(): { promise: Promise<void>; open: () => void } {
+	let open: () => void = () => {};
+	const promise = new Promise<void>((resolve) => {
+		open = resolve;
+	});
+	return { promise, open };
+}
+
+describe('Link — close() vs concurrent health() / connect()', () => {
+	test('health() during a slow close fails and opens nothing; afterwards there is no live object', async () => {
+		const link = new FakeLink({ name: 'a', health: quick });
+		await link.connect();
+		const shut = gate();
+		link.shutGate = shut.promise;
+		const closing = link.close();
+		await sleep(5);
+		const result = await link.health(); // e.g. a /health probe mid-shutdown
+		expect(result.ok).toBe(false);
+		expect(!result.ok && (result.error as LinkError).code).toBe('NOT_READY');
+		shut.open();
+		await closing;
+		expect(link.opens).toBe(1);
+		expect(link.state).toBe('closed');
+		expect(() => link.getInstance()).toThrow(LinkError);
+	});
+
+	test('connect() during a slow close rejects NOT_READY; after the close it reopens', async () => {
+		const link = new FakeLink({ name: 'a' });
+		await link.connect();
+		const shut = gate();
+		link.shutGate = shut.promise;
+		const closing = link.close();
+		await expect(link.connect()).rejects.toBeInstanceOf(LinkError);
+		shut.open();
+		await closing;
+		expect(link.opens).toBe(1);
+		expect(link.state).toBe('closed');
+		link.shutGate = null;
+		await link.connect();
+		expect(link.opens).toBe(2);
+		expect(link.state).toBe('ready');
+	});
+
+	test('a health check already in flight when close() starts cannot reopen the link', async () => {
+		const c = new FakeConnector({
+			name: 'main',
+			health: { ...quick, attempts: 2, timeout: 1_000 },
+		});
+		await c.connect();
+		c.mode = 'fail-ping';
+		c.pingDelay = 30; // the first ping fails mid-close; the retry reconnects
+		const checking = c.health();
+		await sleep(5);
+		const shut = gate();
+		c.shutGate = shut.promise;
+		const closing = c.close();
+		await sleep(80);
+		shut.open();
+		await closing;
+		const result = await checking;
+		expect(result.ok).toBe(false);
+		expect(c.opens).toBe(1);
+		expect(c.state).toBe('closed');
+		expect(() => c.getInstance()).toThrow(LinkError);
+	});
+
+	test('an extra cannot open while its connector is closing', async () => {
+		const c = new FakeConnector({ name: 'main', extras: [{ name: 'x' }] });
+		const x = c.extras.get('x');
+		x.mode = 'fail-open';
+		await c.connect();
+		await sleep(5); // x's first open failed: no driver object
+		x.mode = 'ok';
+		const shut = gate();
+		c.shutGate = shut.promise;
+		const closing = c.close();
+		await sleep(5);
+		await x.connect();
+		await x.health();
+		shut.open();
+		await closing;
+		expect(x.opens).toBe(1);
+		expect(x.state).toBe('closed');
+	});
+
+	test('connect() during a slow close does not restart the recover timer', async () => {
+		const c = new FakeConnector({
+			name: 'main',
+			health: quick,
+			recover: { every: 10 },
+		});
+		await c.connect();
+		const shut = gate();
+		c.shutGate = shut.promise;
+		const closing = c.close();
+		await expect(c.connect()).rejects.toBeInstanceOf(LinkError);
+		shut.open();
+		await closing;
+		expect(c.state).toBe('closed');
+		// No interval left running after close().
+		expect((c as unknown as { timer: unknown }).timer).toBeNull();
+	});
+
+	test('concurrent close() calls share one shutdown', async () => {
+		const link = new FakeLink({ name: 'a' });
+		const events = record(link);
+		await link.connect();
+		await Promise.all([link.close(), link.close()]);
+		expect(link.shuts).toEqual([1]);
+		expect(events).toEqual(['connect:a', 'close:a']);
+	});
+
+	test('a shutdown that hangs is bounded by close.timeout: logged, still closed', async () => {
+		const errors = spyOn(log, 'error').mockImplementation(() => {});
+		try {
+			const c = new FakeConnector({
+				name: 'main',
+				close: { timeout: 30 },
+				extras: [{ name: 'x' }],
+			});
+			await c.connect();
+			const x = c.extras.get('x');
+			await sleep(5);
+			x.shutGate = new Promise(() => {}); // never settles
+			c.shutGate = new Promise(() => {});
+			const started = Date.now();
+			await c.close();
+			expect(Date.now() - started).toBeLessThan(500);
+			expect(x.state).toBe('closed');
+			expect(c.state).toBe('closed');
+			expect(errors).toHaveBeenCalledTimes(2);
+		} finally {
+			errors.mockRestore();
+		}
+	});
+});
+
+describe('Link — health() of an extra', () => {
+	test('does not open an extra while its connector is not ready', async () => {
+		const c = new FakeConnector({
+			name: 'main',
+			health: quick,
+			extras: [{ name: 'x' }],
+		});
+		const x = c.extras.get('x');
+		x.mode = 'fail-open';
+		await c.connect();
+		await sleep(5);
+		c.breaker.open({ ms: 60_000 }); // the connector is down
+		expect(c.state).toBe('failed');
+		x.mode = 'ok';
+		const result = await x.health();
+		expect(result.ok).toBe(false);
+		expect(x.opens).toBe(1);
+		await c.close();
 	});
 });

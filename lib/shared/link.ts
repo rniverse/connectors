@@ -1,8 +1,13 @@
 // lib/shared/link.ts
 
+import { MAX_TIMER_MS } from '@rniverse/utils/generic';
 import { lazy } from '@rniverse/utils/lazy';
 import { log } from '@rniverse/utils/logger';
-import type { BreakerState, CircuitBreaker } from '@rniverse/utils/resilience';
+import {
+	type BreakerState,
+	type CircuitBreaker,
+	timeout,
+} from '@rniverse/utils/resilience';
 import type { Result } from '@rniverse/utils/result';
 import { LinkError } from './errors';
 import { HealthCheck } from './health';
@@ -27,6 +32,8 @@ export type LinkInit = LinkOptions & {
 	parent?: AnyLink;
 	/** Health settings inherited from the connector; `health` overrides them. */
 	defaults?: HealthOptions;
+	/** How long `close()` waits for the driver; inherited from the connector. */
+	close?: { timeout?: number };
 };
 
 /**
@@ -92,6 +99,13 @@ export abstract class Link<
 	// Bumped by close(): anything started under an older epoch — an in-flight
 	// connect, a stale driver event — is ignored.
 	private epoch = 0;
+	// The close() in flight, shared by concurrent calls. While it runs the
+	// link refuses to connect or report healthy — its state only reaches
+	// `closed` once the driver is shut, and nothing may reopen it meanwhile.
+	private pendingClose: Promise<void> | null = null;
+	private shutting = false;
+	// ms close() waits for the driver to shut (0 or Infinity: no limit).
+	private readonly shutLimit: number;
 	private readonly connection = lazy(() => this.__connect());
 	private readonly checker: HealthCheck<unknown>;
 	private readonly handlers = new Map<string, Map<string, Handler>>();
@@ -104,10 +118,18 @@ export abstract class Link<
 		this.name = init.name;
 		this.upstream = init.parent ?? null;
 		this.connector = this.upstream?.name ?? init.name;
+		this.shutLimit = setting({
+			value: init.close?.timeout,
+			env: 'CLOSE_TIMEOUT_MS',
+			min: 0,
+			max: MAX_TIMER_MS,
+			infinite: true,
+			fallback: 10_000,
+		});
 		this.checker = new HealthCheck({
 			name: this.label,
 			target: {
-				connect: () => this.connection.get(),
+				connect: () => this.__ensure(),
 				ping: () => this.ping(),
 				trip: (options) => this.__state({ state: 'failed', ...options }),
 			},
@@ -176,37 +198,35 @@ export abstract class Link<
 	/**
 	 * Create the driver object and connect it — idempotent, concurrent calls
 	 * share one connect. A no-op when there already is one (the driver owns
-	 * reconnecting it). A closed link reopens with a fresh one. An extra
+	 * reconnecting it). A closed link reopens with a fresh one; while a
+	 * `close()` is still running it rejects `NOT_READY` instead. An extra
 	 * connection whose connector isn't ready logs a warning and returns: its
 	 * connector connects it once ready.
 	 */
 	async connect(): Promise<void> {
-		if (this.current === 'closed') this.__state({ state: 'idle' });
+		if (this.shutting) throw this.__closingError();
 		const upstream = this.upstream;
-		if (upstream && upstream.state !== 'ready') {
+		if (upstream && !upstream.live) {
 			log.warn(
-				`${this.label}: waiting — ${upstream.name} is ${upstream.state}`,
+				`${this.label}: waiting — ${upstream.name} is ${upstream.shutting ? 'closing' : upstream.state}`,
 			);
 			return;
 		}
+		if (this.current === 'closed') this.__state({ state: 'idle' });
 		return this.connection.get();
 	}
 
-	/** The owner's close: extras first, then this link. */
-	async close(): Promise<void> {
-		this.epoch++;
-		this.connection.reset();
-		for (const extra of this.__extras()) await extra.close();
-		const instance = this.instance;
-		this.instance = null;
-		this.announced = null;
-		this.held = null;
-		if (instance) {
-			await this.__shut({ instance }).catch((error) => {
-				log.error(error, `${this.label}: shutting the connection failed`);
-			});
-		}
-		this.__state({ state: 'closed' });
+	/**
+	 * The owner's close: extras first (together), then this link. Each driver
+	 * gets `close.timeout` ms to shut (env `CLOSE_TIMEOUT_MS`, default 10000);
+	 * past it the link is `closed` anyway and the error is logged. Concurrent
+	 * calls share one close.
+	 */
+	close(): Promise<void> {
+		this.pendingClose ??= this.__close().finally(() => {
+			this.pendingClose = null;
+		});
+		return this.pendingClose;
 	}
 
 	/** One raw check — no retry, no breaker. Never throws. */
@@ -227,10 +247,11 @@ export abstract class Link<
 	 * that have no driver object yet. Never throws.
 	 */
 	async health(options: HealthCheckOptions = {}): Promise<Result<unknown>> {
-		if (this.current === 'closed') {
-			return { ok: false, error: this.__notReady() };
-		}
+		if (this.gone) return { ok: false, error: this.__notReady() };
 		const result = await this.checker.check(options);
+		// Closed (or closing) while the check ran: it says nothing about a link
+		// that is going away, and must not bring it back.
+		if (this.gone) return { ok: false, error: this.__notReady() };
 		if (result.ok) {
 			if (this.current === 'failed' && this.instance) {
 				this.__state({ state: 'ready' });
@@ -267,6 +288,11 @@ export abstract class Link<
 	/** Whether a driver object exists. */
 	protected get opened(): boolean {
 		return this.instance !== null;
+	}
+
+	/** Whether a `close()` is running. */
+	protected get closing(): boolean {
+		return this.shutting;
 	}
 
 	/** The current epoch — capture it when opening, pass it to `__mark`. */
@@ -313,7 +339,72 @@ export abstract class Link<
 
 	// ── internals ─────────────────────────────────────────────────────────
 
+	/** Closing or closed. */
+	private get gone(): boolean {
+		return this.shutting || this.current === 'closed';
+	}
+
+	/** Open and not closing: what an extra needs from its connector to open. */
+	private get live(): boolean {
+		return this.current === 'ready' && !this.shutting;
+	}
+
+	private __closingError(): LinkError {
+		return new LinkError({
+			code: 'NOT_READY',
+			link: this.name,
+			connector: this.connector,
+			message: `${this.label}: closing`,
+		});
+	}
+
+	/**
+	 * What a health check connects with: the driver object if there is one,
+	 * else a first open — never while closing or closed, and for an extra only
+	 * while its connector is up.
+	 */
+	private async __ensure(): Promise<void> {
+		if (this.shutting) throw this.__closingError();
+		if (this.current === 'closed') throw this.__notReady();
+		if (this.instance) return;
+		const upstream = this.upstream;
+		if (upstream && !upstream.live) {
+			throw new LinkError({
+				code: 'NOT_READY',
+				link: this.name,
+				connector: this.connector,
+				message: `${this.label}: ${upstream.name} is ${upstream.shutting ? 'closing' : upstream.state}`,
+			});
+		}
+		return this.connection.get();
+	}
+
+	private async __close(): Promise<void> {
+		this.shutting = true;
+		try {
+			this.epoch++;
+			this.connection.reset();
+			await Promise.all(this.__extras().map((extra) => extra.close()));
+			const instance = this.instance;
+			this.instance = null;
+			this.announced = null;
+			this.held = null;
+			if (instance) {
+				await timeout(() => this.__shut({ instance }), this.shutLimit).catch(
+					(error: unknown) => {
+						log.error(error, `${this.label}: shutting the connection failed`);
+					},
+				);
+			}
+			this.shutting = false;
+			this.__state({ state: 'closed' });
+		} finally {
+			this.shutting = false;
+		}
+	}
+
 	private async __connect(): Promise<void> {
+		if (this.shutting) throw this.__closingError();
 		const epoch = this.epoch;
 		this.__state({ state: 'connecting' });
 		let instance: Instance;
@@ -343,6 +434,11 @@ export abstract class Link<
 
 	private __state(options: { state: LinkState; error?: unknown }): void {
 		if (this.current === options.state) return;
+		// Closing: nothing but the close itself moves the state. Closed: only a
+		// reopen (connect() → idle) does — a late health check or driver event
+		// must not.
+		if (this.shutting) return;
+		if (this.current === 'closed' && options.state !== 'idle') return;
 		this.current = options.state;
 		const event = { name: this.name };
 		if (options.state === 'ready') {
@@ -382,7 +478,7 @@ export abstract class Link<
 
 	/** Connect the extras that have no driver object yet (closed ones aside). */
 	private __attach(): void {
-		if (this.current !== 'ready') return;
+		if (!this.live) return;
 		for (const extra of this.__extras()) {
 			if (extra.instance || extra.current === 'closed') continue;
 			extra.connect().catch((error: unknown) => {
@@ -421,6 +517,7 @@ export abstract class Connector<
 > extends Link<Instance, Events> {
 	private readonly adopted = new Map<string, AnyLink>();
 	private readonly defaults: HealthOptions;
+	private readonly closeOptions: { timeout?: number } | undefined;
 	private readonly every: number;
 	private timer: ReturnType<typeof setInterval> | null = null;
 	private passing = false;
@@ -428,16 +525,20 @@ export abstract class Connector<
 	constructor(init: LinkInit & ConnectorOptions) {
 		super(init);
 		this.defaults = { ...init.health };
+		this.closeOptions = init.close;
 		this.every = setting({
 			value: init.recover?.every,
 			env: 'RECOVER_EVERY_MS',
 			min: 0,
+			max: MAX_TIMER_MS,
 			fallback: 0,
 		});
 	}
 
 	override async connect(): Promise<void> {
-		this.__watch();
+		// Not while closing: close() just stopped the timer, and this connect
+		// is refused anyway.
+		if (!this.closing) this.__watch();
 		return super.connect();
 	}
 
@@ -453,7 +554,12 @@ export abstract class Connector<
 
 	/** What every extra connection of this connector is created with. */
 	protected __child(options: LinkOptions): LinkInit {
-		return { ...options, parent: this, defaults: this.defaults };
+		return {
+			...options,
+			parent: this,
+			defaults: this.defaults,
+			close: this.closeOptions,
+		};
 	}
 
 	/** Register a declared extra connection. Names are unique per connector. */
